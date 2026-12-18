@@ -1,0 +1,247 @@
+"""Sleek dark-glass WebEngine Settings window for Veil (non-blocking & capture-excluded)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+
+from PySide6.QtCore import QObject, Qt, Signal, Slot
+from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtWebChannel import QWebChannel
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+from .. import __version__
+from ..config import VeilConfig
+from ..connectors.base import ProviderStatus
+from ..win32.stealth import set_capture_excluded
+from .settings_html import SETTINGS_HTML
+from .web import inject_webchannel
+
+
+class _SettingsBridge(QObject):
+    ready = Signal()
+    save_json = Signal(str)
+    preview_voice_json = Signal(str)
+    check_updates_req = Signal(str)
+    install_update_req = Signal()
+    cancel_req = Signal()
+    dragged = Signal(int, int)
+
+    @Slot()
+    def on_ready(self) -> None:
+        self.ready.emit()
+
+    @Slot(str)
+    def on_save(self, payload: str) -> None:
+        self.save_json.emit(payload)
+
+    @Slot(str)
+    def on_preview_voice(self, payload: str) -> None:
+        self.preview_voice_json.emit(payload)
+
+    @Slot(str)
+    def on_check_updates(self, manifest_url: str) -> None:
+        self.check_updates_req.emit(manifest_url)
+
+    @Slot()
+    def on_install_update(self) -> None:
+        self.install_update_req.emit()
+
+    @Slot()
+    def on_cancel(self) -> None:
+        self.cancel_req.emit()
+
+    @Slot(int, int)
+    def on_drag(self, dx: int, dy: int) -> None:
+        self.dragged.emit(dx, dy)
+
+
+class SettingsDialog(QWidget):
+    """Non-blocking dark-glass Apple-inspired Settings window with live provider status & toggles."""
+
+    saved = Signal(object)  # emits updated VeilConfig
+    preview_voice = Signal(dict)  # emits current voice fields for live test
+    check_updates = Signal(str)  # emits manifest_url
+    install_update = Signal()
+
+    def __init__(
+        self,
+        config: VeilConfig,
+        statuses: list[ProviderStatus] | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._config = config
+        self._statuses = statuses or []
+        self._displays: list[dict] = []
+        self._windows: list[dict] = []
+        self._saved_data: dict | None = None
+        self._page_ready = False
+
+        self.setWindowTitle("Veil Settings")
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.resize(560, 680)
+        self._center_on_screen()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        self.view = QWebEngineView(self)
+        self.view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.view.setStyleSheet("background: transparent;")
+        self.view.page().setBackgroundColor(QColor(0, 0, 0, 0))
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+
+        self._bridge = _SettingsBridge(self)
+        self._channel = QWebChannel(self.view.page())
+        self._channel.registerObject("settingsBridge", self._bridge)
+        self.view.page().setWebChannel(self._channel)
+
+        self._bridge.ready.connect(self._on_ready)
+        self._bridge.save_json.connect(self._on_save_json)
+        self._bridge.preview_voice_json.connect(self._on_preview_voice)
+        self._bridge.check_updates_req.connect(self.check_updates.emit)
+        self._bridge.install_update_req.connect(self.install_update.emit)
+        self._bridge.cancel_req.connect(self.hide)
+        self._bridge.dragged.connect(lambda dx, dy: self.move(self.x() + dx, self.y() + dy))
+
+        self.view.setHtml(inject_webchannel(SETTINGS_HTML))
+        layout.addWidget(self.view)
+
+    def _center_on_screen(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        area = screen.availableGeometry()
+        x = area.x() + (area.width() - self.width()) // 2
+        y = area.y() + max(24, (area.height() - self.height()) // 2)
+        self.move(x, y)
+
+    def _on_ready(self) -> None:
+        self._page_ready = True
+        self._hydrate_ui()
+
+    def set_config_and_statuses(
+        self,
+        config: VeilConfig,
+        statuses: list[ProviderStatus],
+        displays: list[dict] | None = None,
+        windows: list[dict] | None = None,
+    ) -> None:
+        self._config = config
+        self._statuses = statuses
+        if displays is not None:
+            self._displays = displays
+        if windows is not None:
+            self._windows = windows
+        if self._page_ready:
+            self._hydrate_ui()
+
+    def update_statuses(
+        self,
+        statuses: list[ProviderStatus],
+        displays: list[dict] | None = None,
+        windows: list[dict] | None = None,
+    ) -> None:
+        self._statuses = statuses
+        if displays is not None:
+            self._displays = displays
+        if windows is not None:
+            self._windows = windows
+        if self._page_ready:
+            self._hydrate_ui()
+
+    def _hydrate_ui(self) -> None:
+        payload = {
+            "app_version": __version__,
+            "config": asdict(self._config),
+            "statuses": [
+                {"id": s.id, "name": s.name, "available": s.available, "detail": s.detail}
+                for s in self._statuses
+            ],
+            "displays": self._displays,
+            "windows": self._windows,
+        }
+        self.view.page().runJavaScript(f"hydrate({json.dumps(payload)})")
+
+    def set_update_status(self, text: str, can_install: bool = False) -> None:
+        if self._page_ready:
+            self.view.page().runJavaScript(f"setUpdateStatus({json.dumps(text)}, {json.dumps(can_install)})")
+
+    def _on_save_json(self, raw: str) -> None:
+        try:
+            self._saved_data = json.loads(raw)
+        except json.JSONDecodeError:
+            self._saved_data = {}
+        updated = self.apply_to_config()
+        self.hide()
+        self.saved.emit(updated)
+
+    def _on_preview_voice(self, raw: str) -> None:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            data = {}
+        self.preview_voice.emit(data)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        set_capture_excluded(int(self.winId()), self._config.stealth_capture)
+        if self._page_ready:
+            self._hydrate_ui()
+
+    def apply_to_config(self) -> VeilConfig:
+        if not self._saved_data:
+            return self._config
+        d = self._saved_data
+        self._config.agent_name = str(d.get("agent_name") or "").strip() or "Veil"
+        self._config.wake_word = str(d.get("wake_word") or "").strip()
+        self._config.wake_word_enabled = bool(d.get("wake_word_enabled", True))
+        self._config.provider = str(d.get("provider") or "auto")
+        self._config.model = str(d.get("model") or "").strip()
+        self._config.api_key = str(d.get("api_key") or "").strip()
+        self._config.antigravity_mode = str(d.get("antigravity_mode") or "auto")
+        self._config.ollama_url = str(d.get("ollama_url") or "").strip() or "http://127.0.0.1:11434"
+        self._config.ollama_model = str(d.get("ollama_model") or "").strip() or "qwen2.5vl:7b"
+        self._config.low_token_mode = bool(d.get("low_token_mode", True))
+        sq = str(d.get("screenshot_quality") or "balanced").lower()
+        self._config.screenshot_quality = sq if sq in {"eco", "balanced", "sharp"} else "balanced"
+        self._config.use_som_overlay = bool(d.get("use_som_overlay", True))
+        self._config.stt_engine = str(d.get("stt_engine") or "faster-whisper")
+        self._config.whisper_model = str(d.get("whisper_model") or "base")
+        self._config.whisper_device = str(d.get("whisper_device") or "auto")
+        ve = str(d.get("vad_engine") or "silero").lower()
+        self._config.vad_engine = ve if ve in {"silero", "rms"} else "silero"
+        try:
+            self._config.vad_silence_ms = max(300, min(5000, int(d.get("vad_silence_ms") or 900)))
+        except (TypeError, ValueError):
+            self._config.vad_silence_ms = 900
+        self._config.barge_in_enabled = bool(d.get("barge_in_enabled", True))
+        try:
+            self._config.target_monitor = max(1, int(d.get("target_monitor") or 1))
+        except (TypeError, ValueError):
+            self._config.target_monitor = 1
+        self._config.tts_enabled = bool(d.get("tts_enabled", True))
+        self._config.tts_preset = str(d.get("tts_preset") or "jarvis")
+        self._config.tts_engine = str(d.get("tts_engine") or "edge")
+        self._config.tts_voice = str(d.get("tts_voice") or "en-GB-OliverNeural").strip()
+        self._config.kokoro_voice = str(d.get("kokoro_voice") or "bm_george").strip()
+        self._config.listen_meeting_audio = bool(d.get("listen_meeting_audio", False))
+        self._config.stealth_capture = bool(d.get("stealth_capture", True))
+        self._config.start_hidden = bool(d.get("start_hidden", False))
+        self._config.redact_pii_in_history = bool(d.get("redact_pii_in_history", True))
+        self._config.save_screenshots_in_history = bool(d.get("save_screenshots_in_history", True))
+        self._config.update_manifest_url = str(d.get("update_manifest_url") or "").strip()
+        self._config.auto_check_updates = bool(d.get("auto_check_updates", True))
+        pmode = str(d.get("permission_mode") or "auto")
+        if pmode not in {"turbo", "auto", "request_review"}:
+            pmode = "auto"
+        self._config.permission_mode = pmode
+        self._config.confirm_risky_actions = pmode != "turbo"
+        return self._config

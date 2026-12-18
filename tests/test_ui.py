@@ -1,0 +1,168 @@
+import sys
+import time
+
+from PySide6.QtWidgets import QApplication
+
+from veil.config import VeilConfig
+from veil.history import ActivityStore
+from veil.ui.app import VeilApplication
+from veil.ui.approval import ApprovalDialog
+from veil.ui.dashboard import DashboardDialog
+from veil.ui.meet_window import MeetWindow
+from veil.ui.settings import SettingsDialog
+from veil.win32.stealth import is_capture_excluded
+
+
+def test_dialogs_apply_meeting_stealth(tmp_path):
+    app = QApplication.instance() or QApplication(sys.argv)
+    approval = ApprovalDialog("Send test message?", stealth_enabled=True)
+    approval.show()
+    app.processEvents()
+    assert is_capture_excluded(int(approval.winId())) is True
+    approval.close()
+
+    settings = SettingsDialog(VeilConfig(stealth_capture=True), [])
+    settings.show()
+    deadline = time.monotonic() + 4.0
+    while not settings._page_ready and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.02)
+    assert settings._page_ready is True
+    assert settings.isVisible() is True
+    assert is_capture_excluded(int(settings.winId())) is True
+    settings.close()
+
+    store = ActivityStore(path=tmp_path / "activity.json")
+    e1 = store.add("Text", "ChatGPT", "open VS Code", "Opened Visual Studio Code.", ["open(VS Code)"])
+    e2 = store.add("Text", "ChatGPT", "second prompt", "Second reply.")
+    assert len(store.list_entries()) == 2
+    dash = DashboardDialog(store, stealth_enabled=True, agent_name="Friday")
+    dash.show()
+    deadline = time.monotonic() + 4.0
+    while not dash._page_ready and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.02)
+    assert dash._page_ready is True
+    assert is_capture_excluded(int(dash.winId())) is True
+    dash._delete_entry(e1.id)
+    assert len(store.list_entries()) == 1 and store.list_entries()[0].id == e2.id
+    dash._clear()
+    assert len(store.list_entries()) == 0
+    dash.close()
+
+    meet = MeetWindow(stealth_enabled=True, agent_name="Friday")
+    meet.show_answer("What is REST vs GraphQL?", "**Answer:**\nREST uses resource endpoints; GraphQL queries exact fields.\n\n**Explanation:**\n- Avoids over-fetching.")
+    deadline = time.monotonic() + 4.0
+    while not meet._page_ready and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.02)
+    assert meet._page_ready is True
+    assert is_capture_excluded(int(meet.winId())) is True
+    meet.close()
+
+
+def test_veil_application_dynamic_island_modes(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    veil_app = VeilApplication([], warmup=False)
+    try:
+        assert veil_app.bar.isVisible() is True
+        deadline = time.monotonic() + 4.0
+        while not veil_app.bar._page_ready and time.monotonic() < deadline:
+            veil_app.qt_app.processEvents()
+            time.sleep(0.02)
+        assert veil_app.bar._page_ready is True
+        assert veil_app.bar.current_mode == "island"
+        assert veil_app.bar.width() <= 210
+        assert veil_app.bar.height() <= 90
+        assert is_capture_excluded(int(veil_app.bar.winId())) is True
+
+        # Interactive listening mode now lives inside the compact pill bar (no separate tall orb circle)
+        veil_app.bar.set_agent_name("Jarvis")
+        veil_app.bar.set_listening(True)
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "listening"
+        assert veil_app.bar.width() <= 260
+        assert veil_app.bar.height() <= 90
+
+        # Pressing toggle shortcut while in listening orb opens the controls popover
+        veil_app.toggle_bar_visibility()
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "popover"
+        veil_app.bar.collapse_to_island()
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "listening"
+
+        veil_app.bar.set_listening(False)
+        veil_app.bar.set_thinking(True, "Looking into it…")
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "thinking"
+
+        veil_app.bar.show_reply("Opened Chrome.")
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "island"
+
+        veil_app.bar.show_reply("Opened Chrome.", open_card=True)
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "reply"
+
+        veil_app.bar.collapse_to_island()
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "island"
+
+        veil_app.bar.open_popover()
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "popover"
+
+        # Explicitly opened card MUST stay open when mic/VAD/thinking events fire
+        veil_app.bar.set_listening(True)
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode in ("popover", "reply")
+
+        veil_app.bar.set_listening(False)
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode in ("popover", "reply")
+
+        veil_app.bar.set_thinking(True, "Looking into it…")
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode in ("popover", "reply")
+
+        veil_app.bar.show_reply("Opened YouTube inside Chrome.")
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.current_mode == "reply"
+
+        veil_app.bar.set_speaking(True, "Opened YouTube inside Chrome.")
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar._speaking is True
+
+        veil_app.bar.set_speaking(False, "")
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar._speaking is False
+
+        veil_app.open_settings()
+        deadline2 = time.monotonic() + 4.0
+        while not veil_app.settings_win._page_ready and time.monotonic() < deadline2:
+            veil_app.qt_app.processEvents()
+            time.sleep(0.02)
+        assert veil_app.settings_win.isVisible() is True
+        assert veil_app.settings_win._page_ready is True
+        veil_app.settings_win.hide()
+
+        veil_app.hide_bar()
+        assert veil_app.bar.isVisible() is False
+
+        veil_app.bar.set_listening(True)
+        veil_app.bar.set_thinking(True, "Running…")
+        veil_app.bar.show_reply("Done in background.")
+        veil_app.bar.set_speaking(True, "Done in background.")
+        veil_app.bar.set_speaking(False, "")
+        veil_app.qt_app.processEvents()
+        assert veil_app.bar.isVisible() is False
+
+        veil_app.toggle_bar_visibility()
+        assert veil_app.bar.isVisible() is True
+        assert veil_app.bar.current_mode == "popover"
+    finally:
+        veil_app.cleanup()
+        veil_app.bar.close()
+        veil_app.overlay.close()
+        veil_app.tray.hide()

@@ -1,0 +1,266 @@
+"""Zero-latency local command matcher with smart web/browser context linking."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from .base import AgentAction
+
+KNOWN_SITES: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "google": "https://www.google.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "reddit": "https://www.reddit.com",
+    "linkedin": "https://www.linkedin.com",
+    "instagram": "https://www.instagram.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "netflix": "https://www.netflix.com",
+    "maps": "https://maps.google.com",
+    "google maps": "https://maps.google.com",
+    "drive": "https://drive.google.com",
+    "google drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "google docs": "https://docs.google.com",
+    "notion": "https://www.notion.so",
+    "whatsapp": "https://web.whatsapp.com",
+    "meet": "https://meet.google.com",
+    "google meet": "https://meet.google.com",
+}
+
+BROWSER_NAMES = ("chrome", "google chrome", "edge", "microsoft edge", "firefox", "brave", "opera")
+
+
+@dataclass
+class LocalCommandResult:
+    handled: bool
+    reply: str = ""
+    actions: list[AgentAction] | None = None
+    ui_command: str = ""  # hide | show_numbers | stealth_on | stealth_off | mute | meeting_on | meeting_off | settings
+
+
+def resolve_web_url(target: str) -> str | None:
+    low = target.strip().lower()
+    if low in KNOWN_SITES:
+        return KNOWN_SITES[low]
+    if low.startswith(("http://", "https://")):
+        return target.strip()
+    if re.fullmatch(r"[a-z0-9.-]+\.(?:com|org|net|io|ai|dev|co|in|edu|gov)(?:/.*)?", low):
+        return f"https://{target.strip()}"
+    return None
+
+
+def match_local_command(
+    text: str,
+    active_window: str = "",
+    last_browser: str = "",
+) -> LocalCommandResult:
+    raw = text.strip()
+    low = re.sub(r"[.!?,]+$", "", raw.lower().strip())
+    # Strip polite filler so "can you open Chrome please" hits the 0ms local fast-path instead of calling the LLM
+    low = re.sub(
+        r"^(?:please|can you|could you|would you|will you|hey|just)\s+",
+        "",
+        low,
+    ).strip()
+    low = re.sub(r"\s+(?:please|for me|right now|now)$", "", low).strip()
+    raw = re.sub(
+        r"^(?:please|can you|could you|would you|will you|hey|just)\s+",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
+    raw = re.sub(r"\s+(?:please|for me|right now|now)([.!?]*)$", r"\1", raw, flags=re.IGNORECASE).strip()
+
+    # Veil UI, Stealth, & Meeting Audio commands
+    if low in {"hide", "hide bar", "go to background", "background mode", "minimize"}:
+        return LocalCommandResult(handled=True, reply="Moving to the background.", ui_command="hide")
+    if low in {"stealth on", "hide from meeting", "hide from stream", "enable stealth"}:
+        return LocalCommandResult(handled=True, reply="Meeting stealth enabled.", ui_command="stealth_on")
+    if low in {"stealth off", "disable stealth", "show in stream"}:
+        return LocalCommandResult(handled=True, reply="Meeting stealth disabled.", ui_command="stealth_off")
+    if low in {"listen to meeting", "meeting audio on", "hear meeting", "hear output"}:
+        return LocalCommandResult(handled=True, reply="Now listening to meeting audio.", ui_command="meeting_on")
+    if low in {"stop meeting audio", "meeting audio off", "stop hearing meeting"}:
+        return LocalCommandResult(handled=True, reply="Stopped listening to meeting audio.", ui_command="meeting_off")
+    if low in {"mute", "stop speaking", "be quiet", "quiet", "shut up", "silence"}:
+        return LocalCommandResult(handled=True, reply="", ui_command="mute")
+    if low in {"cancel", "stop task", "abort", "never mind"}:
+        return LocalCommandResult(handled=True, reply="Stopped.", ui_command="cancel")
+    if low in {
+        "new task",
+        "start new task",
+        "start a new task",
+        "reset task",
+        "reset memory",
+        "clear memory",
+        "forget previous",
+        "forget previous task",
+    }:
+        return LocalCommandResult(handled=True, reply="Started a new task session. Memory cleared.", ui_command="new_task")
+    if low in {"show numbers", "number controls", "numbers"}:
+        return LocalCommandResult(handled=True, reply="Numbered controls shown.", ui_command="show_numbers")
+    if low in {"settings", "open settings"}:
+        return LocalCommandResult(handled=True, reply="Opening settings.", ui_command="settings")
+    if low in {
+        "start dictation",
+        "dictation on",
+        "enable dictation",
+        "dictate",
+        "dictation mode",
+        "start dictating",
+    }:
+        return LocalCommandResult(
+            handled=True,
+            reply="Live dictation on. Speak naturally and words type as you talk.",
+            ui_command="dictation_on",
+        )
+    if low in {
+        "stop dictation",
+        "dictation off",
+        "disable dictation",
+        "stop dictating",
+        "exit dictation",
+    }:
+        return LocalCommandResult(handled=True, reply="Live dictation off.", ui_command="dictation_off")
+
+    # Click numbered control from overlay
+    m_num = re.fullmatch(r"(?:click|press|select|tap)\s+(?:number\s+)?(\d+)", low)
+    if m_num:
+        return LocalCommandResult(
+            handled=True,
+            reply=f"Clicking control {m_num.group(1)}.",
+            actions=[AgentAction(action="click_number", target=m_num.group(1))],
+        )
+
+    if low in {
+        "open a new tab",
+        "open new tab",
+        "new tab",
+        "open tab",
+        "open a tab",
+        "create a new tab",
+    }:
+        return LocalCommandResult(
+            handled=True,
+            reply="Opened a new tab.",
+            actions=[AgentAction(action="new_tab")],
+        )
+    if low in {"close tab", "close this tab", "close the tab", "close current tab"}:
+        return LocalCommandResult(
+            handled=True,
+            reply="Closed the tab.",
+            actions=[AgentAction(action="browser_shortcut", shortcut="ctrl+w")],
+        )
+    if low in {"next tab", "switch tab"}:
+        return LocalCommandResult(
+            handled=True,
+            reply="Switched to next tab.",
+            actions=[AgentAction(action="browser_shortcut", shortcut="ctrl+tab")],
+        )
+    if low in {"previous tab", "prev tab"}:
+        return LocalCommandResult(
+            handled=True,
+            reply="Switched to previous tab.",
+            actions=[AgentAction(action="browser_shortcut", shortcut="ctrl+shift+tab")],
+        )
+    if low in {"reopen closed tab", "reopen tab"}:
+        return LocalCommandResult(
+            handled=True,
+            reply="Reopened closed tab.",
+            actions=[AgentAction(action="browser_shortcut", shortcut="ctrl+shift+t")],
+        )
+
+    # Scrolling
+    if low in {"scroll down", "page down", "down"}:
+        return LocalCommandResult(
+            handled=True,
+            reply="Scrolled down.",
+            actions=[AgentAction(action="scroll", delta=4)],
+        )
+    if low in {"scroll up", "page up", "up"}:
+        return LocalCommandResult(
+            handled=True,
+            reply="Scrolled up.",
+            actions=[AgentAction(action="scroll", delta=-4)],
+        )
+
+    # Opening websites inside an explicit browser ("open youtube in chrome")
+    m_open_in = re.fullmatch(
+        r"(?:open|launch|go to)\s+(.+?)\s+in\s+(chrome|google chrome|edge|microsoft edge|firefox|brave)",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if m_open_in:
+        site = m_open_in.group(1).strip()
+        web_url = resolve_web_url(site)
+        if web_url is not None:
+            return LocalCommandResult(
+                handled=True,
+                reply=f"Opening {site} in {m_open_in.group(2).strip()}.",
+                actions=[AgentAction(action="open_in_browser", target=web_url)],
+            )
+
+    # Opening websites, apps, or folders (with browser context awareness!)
+    m_open = re.fullmatch(r"(?:open|launch|start|go to)\s+(.+)", raw, flags=re.IGNORECASE)
+    if m_open:
+        target = m_open.group(1).strip().rstrip(".!?")
+        if re.match(r"^(?:the|a|an)\s+", target, flags=re.IGNORECASE):
+            target = re.sub(r"^(?:the|a|an)\s+", "", target, flags=re.IGNORECASE).strip()
+        if not re.search(r"\b(and|then|for)\b", target, flags=re.IGNORECASE):
+            web_url = resolve_web_url(target)
+            if web_url is not None:
+                return LocalCommandResult(
+                    handled=True,
+                    reply=f"Opening {target}.",
+                    actions=[AgentAction(action="open_in_browser", target=web_url)],
+                )
+            # If user is currently in a browser or just opened a browser, let non-desktop targets
+            # resolve cleanly via AI planner (or search/navigate) rather than failing as a missing app.
+            in_browser = bool(last_browser) or any(b in active_window.lower() for b in BROWSER_NAMES)
+            if low.startswith("go to ") and in_browser:
+                return LocalCommandResult(handled=False)
+            return LocalCommandResult(
+                handled=True,
+                reply=f"Opening {target}.",
+                actions=[AgentAction(action="open", target=target)],
+            )
+
+    # Direct shortcut press
+    m_press = re.fullmatch(r"(?:press|hit)\s+([a-z0-9+\-\s]+)", low)
+    if m_press:
+        chord = m_press.group(1).strip().replace(" ", "+")
+        return LocalCommandResult(
+            handled=True,
+            reply=f"Pressed {chord}.",
+            actions=[AgentAction(action="press", shortcut=chord)],
+        )
+
+    # Direct UIA control click ("click Save", "click Search button")
+    m_click = re.fullmatch(r"(?:click|tap)\s+(?:the\s+)?(.+?)(?:\s+button)?", raw, flags=re.IGNORECASE)
+    if m_click:
+        target = m_click.group(1).strip().rstrip(".!?")
+        if target and target.lower() not in {"it", "that", "this", "there"} and not re.search(
+            r"\b(and|then|first|second|third|top|bottom|left|right|after|result|icon|link)\b",
+            target,
+            flags=re.IGNORECASE,
+        ):
+            return LocalCommandResult(
+                handled=True,
+                reply=f"Clicking {target}.",
+                actions=[AgentAction(action="click_control", target=target)],
+            )
+
+    # Direct typing ("type hello world")
+    m_type = re.fullmatch(r"type\s+(.+)", raw, flags=re.IGNORECASE)
+    if m_type:
+        return LocalCommandResult(
+            handled=True,
+            reply="Typed.",
+            actions=[AgentAction(action="type", text=m_type.group(1))],
+        )
+
+    return LocalCommandResult(handled=False)

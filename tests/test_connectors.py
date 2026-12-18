@@ -1,0 +1,468 @@
+from veil.config import VeilConfig
+from veil.connectors.antigravity import AntigravityConnector
+from veil.connectors.base import (
+    AgentAction,
+    AgentTurn,
+    build_meet_prompt,
+    build_system_prompt,
+    load_agent_markdown,
+    parse_agent_turn,
+)
+from veil.connectors.codex import CodexConnector, parse_tool_steps
+from veil.connectors.local_commands import match_local_command
+from veil.connectors.router import AgentRouter
+from veil.history import ActivityStore, redact_pii
+from veil.win32.screen import ScreenShot
+
+
+def test_local_commands_fast_path():
+    assert match_local_command("hide").ui_command == "hide"
+    assert match_local_command("stealth on").ui_command == "stealth_on"
+    assert match_local_command("stealth off").ui_command == "stealth_off"
+    assert match_local_command("mute").ui_command == "mute"
+    assert match_local_command("show numbers").ui_command == "show_numbers"
+
+    scroll = match_local_command("scroll down")
+    assert scroll.handled is True
+    assert scroll.actions and scroll.actions[0].action == "scroll"
+
+    open_app = match_local_command("open downloads")
+    assert open_app.handled is True
+    assert open_app.actions and open_app.actions[0].target == "downloads"
+
+    open_yt = match_local_command("open YouTube", active_window="Google Chrome", last_browser="chrome")
+    assert open_yt.handled is True
+    assert open_yt.actions and open_yt.actions[0].action == "open_in_browser"
+    assert open_yt.actions[0].target == "https://www.youtube.com"
+
+    assert "Optional Context Linking" in load_agent_markdown()
+
+    num = match_local_command("click 3")
+    assert num.handled is True
+    assert num.actions and num.actions[0].action == "click_number" and num.actions[0].target == "3"
+
+    # Multi-step intent should go to AI planner rather than local fast-path
+    complex_cmd = match_local_command("open chrome and search for weather")
+    assert complex_cmd.handled is False
+
+
+def test_parse_agent_turn_variants():
+    fenced = 'Sure:\n```json\n{"reply": "Clicking Save.", "done": true, "actions": [{"action": "click_control", "target": "Save"}]}\n```'
+    t1 = parse_agent_turn(fenced)
+    assert t1.reply == "Clicking Save."
+    assert t1.done is True
+    assert len(t1.actions) == 1
+    assert t1.actions[0].action == "click_control"
+
+    plain = "The battery is at 80%."
+    t2 = parse_agent_turn(plain)
+    assert t2.reply == plain
+    assert t2.actions == []
+
+
+def test_provider_statuses_run_cleanly():
+    codex_st = CodexConnector().status()
+    agy_st = AntigravityConnector().status()
+    assert codex_st.id == "codex"
+    assert agy_st.id == "antigravity"
+    # On machines with VS Code ChatGPT extension / Opensky / Codex CLI installed, Codex is auto-detected.
+    if codex_st.available:
+        assert "Detected at" in codex_st.detail
+
+
+def test_parse_codex_tool_steps():
+    steps = parse_tool_steps(
+        '{"steps": [{"action": "open", "target": "Notepad"}, {"action": "type", "text": "hello"}]}'
+    )
+    assert len(steps) == 2
+    assert steps[0].action == "open" and steps[0].target == "Notepad"
+    assert steps[1].action == "type" and steps[1].text == "hello"
+
+
+def test_router_risky_action_confirmation_blocks_when_denied(monkeypatch):
+    class FakeProvider:
+        id = "fake"
+        name = "Fake"
+
+        def plan_step(self, prompt, screenshot, controls_text, history):
+            return AgentTurn(
+                reply="Sending email.",
+                done=True,
+                actions=[AgentAction(action="click", x=500, y=500, risky=True, reason="Send email")],
+            )
+
+    class FakeScreen:
+        def capture(self):
+            return ScreenShot(1920, 1080, 0, 0, b"png", b"jpg")
+
+    class FakeUIA:
+        def foreground_info(self):
+            return 1, "Mail"
+
+        def list_controls(self, **kwargs):
+            return "Mail", []
+
+    class FakeInput:
+        called = False
+
+        def click(self, *args, **kwargs):
+            self.called = True
+
+    fake_input = FakeInput()
+    router = AgentRouter(
+        VeilConfig(confirm_risky_actions=True),
+        win_input=fake_input,
+        uia=FakeUIA(),
+        screen=FakeScreen(),
+        confirm_callback=lambda reason: False,
+    )
+    monkeypatch.setattr(router, "select_provider", lambda: FakeProvider())
+
+    res = router.run_command("send the email now")
+    assert res.reply == "Action cancelled."
+    assert fake_input.called is False
+
+
+def test_router_chrome_then_youtube_opens_inside_chrome():
+    calls = []
+
+    class FakeInput:
+        def launch(self, target):
+            calls.append(("launch", target))
+            return f"Opened {target}."
+
+        def press_shortcut(self, chord):
+            calls.append(("press", chord))
+
+        def type_text(self, text):
+            calls.append(("type", text))
+
+    class FakeUIA:
+        def foreground_info(self):
+            return 1, "Desktop"
+
+    router = AgentRouter(VeilConfig(), win_input=FakeInput(), uia=FakeUIA())
+    r1 = router.run_command("open Chrome")
+    assert "chrome" in r1.reply.lower()
+    assert router._last_browser == "chrome"
+
+    r2 = router.run_command("open YouTube")
+    assert "youtube" in r2.reply.lower()
+    assert ("launch", "https://www.youtube.com") not in calls
+    assert ("press", "ctrl+l") in calls
+    assert ("type", "https://www.youtube.com") in calls
+    assert ("press", "enter") in calls
+    assert len(router.history) >= 4
+
+
+def test_router_chrome_then_vscode_stays_independent():
+    calls = []
+
+    class FakeInput:
+        def launch(self, target):
+            calls.append(("launch", target))
+            return f"Opened {target}."
+
+        def press_shortcut(self, chord):
+            calls.append(("press", chord))
+
+        def type_text(self, text):
+            calls.append(("type", text))
+
+    class FakeUIA:
+        def foreground_info(self):
+            return 1, "Google Chrome"
+
+    router = AgentRouter(VeilConfig(), win_input=FakeInput(), uia=FakeUIA())
+    router.run_command("open Chrome")
+    r2 = router.run_command("open VS Code")
+    assert "vs code" in r2.reply.lower() or "visual studio" in r2.reply.lower()
+    assert ("launch", "VS Code") in calls
+    assert ("press", "ctrl+l") not in calls
+
+
+def test_router_includes_meeting_audio_in_context():
+    router = AgentRouter(VeilConfig(low_token_mode=True))
+    for i in range(15):
+        router.history.append({"role": "user", "content": f"msg {i}"})
+        router.add_meeting_transcript(f"meeting line {i}")
+    ctx = router._context_history()
+    # At least 10 recent history messages (5+ turns) + 1 meeting summary system entry
+    assert 10 <= len(ctx) <= 12
+    assert len(build_system_prompt(compact=True)) < len(build_system_prompt(compact=False))
+
+
+def test_permission_modes_turbo_auto_request_review(monkeypatch):
+    class FakeProvider:
+        id = "fake"
+        name = "Fake"
+
+        def plan_step(self, prompt, screenshot, controls_text, history):
+            return AgentTurn(
+                reply="Clicked.",
+                done=True,
+                actions=[AgentAction(action="click", x=500, y=500, risky=False)],
+            )
+
+    class FakeScreen:
+        def capture(self):
+            return ScreenShot(1920, 1080, 0, 0, b"", b"jpg")
+
+    class FakeUIA:
+        def foreground_info(self):
+            return 1, "App"
+
+        def list_controls(self, **kwargs):
+            return "App", []
+
+    class FakeInput:
+        clicks = 0
+
+        def click(self, *args, **kwargs):
+            self.clicks += 1
+
+    # 1. request_review confirms even non-risky clicks
+    inp1 = FakeInput()
+    r_review = AgentRouter(
+        VeilConfig(permission_mode="request_review"),
+        win_input=inp1,
+        uia=FakeUIA(),
+        screen=FakeScreen(),
+        confirm_callback=lambda _: False,
+    )
+    monkeypatch.setattr(r_review, "select_provider", lambda: FakeProvider())
+    assert r_review.run_command("click middle").reply == "Action cancelled."
+    assert inp1.clicks == 0
+
+    # 2. turbo skips confirmation even on risky actions
+    class RiskyProvider(FakeProvider):
+        def plan_step(self, prompt, screenshot, controls_text, history):
+            return AgentTurn(
+                reply="Sent.",
+                done=True,
+                actions=[AgentAction(action="click", x=500, y=500, risky=True, reason="Send")],
+            )
+
+    inp2 = FakeInput()
+    r_turbo = AgentRouter(
+        VeilConfig(permission_mode="turbo"),
+        win_input=inp2,
+        uia=FakeUIA(),
+        screen=FakeScreen(),
+        confirm_callback=lambda _: False,
+    )
+    monkeypatch.setattr(r_turbo, "select_provider", lambda: RiskyProvider())
+    assert r_turbo.run_command("send it").reply == "Sent."
+    assert inp2.clicks == 1
+
+
+def test_compact_prompt_keeps_safety_and_provider_fallback(tmp_path, monkeypatch):
+    compact = build_system_prompt(compact=True, agent_name="Jarvis")
+    assert "Jarvis" in compact
+    assert "[Meeting audio]" in compact
+
+    assert "[REDACTED_KEY]" in redact_pii("key sk-1234567890abcdef12345")
+    store = ActivityStore(path=tmp_path / "act.json")
+    e1 = store.add("Text", "Test", "email user@example.com", "ok", redact=True, save_screenshot=False)
+    e2 = store.add("Text", "Test", "keep this entry", "ok", redact=True, save_screenshot=False)
+    assert "[REDACTED_EMAIL]" in e1.prompt
+    assert store.delete_entry(e1.id) is True
+    assert len(store.list_entries()) == 1 and store.list_entries()[0].id == e2.id
+    assert store.delete_entry("missing-id") is False
+
+    class BrokenProvider:
+        id = "broken"
+        name = "Broken"
+
+        def plan_step(self, *args, **kwargs):
+            raise RuntimeError("Transient 503")
+
+    class HealthyProvider:
+        id = "healthy"
+        name = "Healthy"
+
+        def plan_step(self, *args, **kwargs):
+            return AgentTurn(reply="Fallback succeeded.", done=True, actions=[])
+
+    class FakeScreen:
+        def capture(self, **kwargs):
+            return ScreenShot(1920, 1080, 0, 0, b"", b"jpg")
+
+    class FakeUIA:
+        def foreground_info(self):
+            return 1, "App"
+
+        def resolve_target_window(self, **kwargs):
+            return 1, "App"
+
+        def list_controls(self, **kwargs):
+            return "App", []
+
+    router = AgentRouter(VeilConfig(provider="auto"), uia=FakeUIA(), screen=FakeScreen())
+    monkeypatch.setattr(router, "_candidate_providers", lambda: [BrokenProvider(), HealthyProvider()])
+    res = router.run_command("check status")
+    assert res.reply == "Fallback succeeded."
+
+
+def test_meet_agent_new_task_and_self_verification(monkeypatch):
+    meet_prompt = build_meet_prompt("Friday")
+    assert "Friday" in meet_prompt
+    assert "**Answer:**" in meet_prompt
+    assert "MEET" in load_agent_markdown("MEET_AGENT.md").upper()
+
+    class FakeScreen:
+        def capture(self, **kwargs):
+            return ScreenShot(1920, 1080, 0, 0, b"", b"jpg")
+
+    class FakeUIA:
+        def foreground_info(self):
+            return 1, "Google Chrome"
+
+        def resolve_target_window(self, **kwargs):
+            return 1, "Google Chrome"
+
+        def list_controls(self, **kwargs):
+            return "Google Chrome", []
+
+    class FakeInput:
+        launched = []
+
+        def launch(self, target):
+            self.launched.append(target)
+            return f"Opened {target}."
+
+        def press_shortcut(self, chord):
+            pass
+
+        def type_text(self, text):
+            pass
+
+        def focus_window(self, hwnd):
+            return True
+
+    # 1. Provider claiming Done with empty actions on an action request is forced to self-verify and act
+    calls = {"n": 0}
+
+    class SelfVerifyProvider:
+        id = "sv"
+        name = "SV"
+
+        def plan_step(self, prompt, screenshot, controls_text, history):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return AgentTurn(reply="Opened Notepad.", done=True, actions=[])
+            assert "SELF-VERIFICATION" in controls_text
+            return AgentTurn(
+                reply="Opened Notepad.",
+                done=True,
+                actions=[AgentAction(action="open", target="Notepad")],
+            )
+
+        def answer_meet(self, transcript, recent_notes=None):
+            return f"**Answer:** Fast answer for: {transcript}"
+
+    inp = FakeInput()
+    router = AgentRouter(VeilConfig(), win_input=inp, uia=FakeUIA(), screen=FakeScreen())
+    monkeypatch.setattr(router, "_candidate_providers", lambda: [SelfVerifyProvider()])
+
+    res = router.run_command("open Notepad and write hello")
+    assert calls["n"] == 2
+    assert "Notepad" in inp.launched
+    assert "Notepad" in res.reply
+
+    # 2. Meet Q&A uses fast text-only answer_meet()
+    meet_ans = router.answer_meet_question("What is polymorphism?")
+    assert "Fast answer for: What is polymorphism?" in meet_ans
+
+    # 3. Session memory tracks >= 5 turns and "new task" clears it cleanly
+    router.run_command("open Chrome")
+    assert router._last_browser == "chrome"
+    assert len(router.history) >= 2
+    reset_res = router.run_command("new task")
+    assert "cleared" in reset_res.reply.lower()
+    assert router.history == []
+    assert router._last_browser == ""
+
+    # 4. Inline "new task <cmd>" clears old history then executes fresh command
+    router.history.append({"role": "user", "content": "old task"})
+    r_inline = router.run_command("new task open Notepad")
+    assert "notepad" in r_inline.reply.lower()
+    assert all(m["content"] != "old task" for m in router.history)
+
+
+def test_browser_commands_never_type_into_terminal_and_dictation_toggles():
+    class TerminalFocusedUIA:
+        def foreground_info(self):
+            return 99, "Windows PowerShell"
+
+        def resolve_target_window(self, **kwargs):
+            return 99, "Windows PowerShell"
+
+        def list_open_windows(self):
+            return []
+
+        def list_controls(self, **kwargs):
+            return "Windows PowerShell", []
+
+    class TrackedInput:
+        def __init__(self):
+            self.shortcuts = []
+            self.typed = []
+            self.browser_urls = []
+            self.launched = []
+
+        def press_shortcut(self, chord):
+            self.shortcuts.append(chord)
+
+        def type_text(self, text):
+            self.typed.append(text)
+
+        def open_url_in_browser(self, browser, url):
+            self.browser_urls.append((browser, url))
+            return f"Opened {url} in {browser}."
+
+        def launch(self, target):
+            self.launched.append(target)
+            return f"Opened {target}."
+
+        def focus_window(self, hwnd):
+            return True
+
+    inp = TrackedInput()
+    router = AgentRouter(VeilConfig(), win_input=inp, uia=TerminalFocusedUIA(), screen=None)
+    router.run_command("open Chrome")
+    res = router.run_command("open youtube in chrome")
+    assert inp.browser_urls == [("chrome", "https://www.youtube.com")]
+    # Terminal must never receive blind ctrl+l + URL typing!
+    assert "ctrl+l" not in inp.shortcuts
+    assert not any("youtube" in t for t in inp.typed)
+    assert "youtube" in res.reply.lower()
+
+    d_on = router.run_command("start dictation")
+    assert d_on.ui_command == "dictation_on"
+    d_off = router.run_command("stop dictation")
+    assert d_off.ui_command == "dictation_off"
+
+    # Polite phrases also resolve locally without touching any LLM/terminal
+    polite = router.run_command("can you open Chrome please")
+    assert "chrome" in polite.reply.lower()
+    assert ("launch" in str(inp.launched[-1]).lower() or "chrome" in str(inp.launched[-1]).lower())
+
+    # Open a new tab resolves locally and sends ctrl+t to browser window (not terminal)
+    class BrowserOpenUIA:
+        def foreground_info(self):
+            return 99, "Windows PowerShell"
+
+        def resolve_target_window(self, **kwargs):
+            return 99, "Windows PowerShell"
+
+        def list_open_windows(self):
+            return [type("W", (), {"hwnd": 777, "title": "New Tab - Google Chrome"})()]
+
+        def list_controls(self, **kwargs):
+            return "Windows PowerShell", []
+
+    tab_router = AgentRouter(VeilConfig(), win_input=inp, uia=BrowserOpenUIA(), screen=None)
+    tab_res = tab_router.run_command("open a new tab")
+    assert "tab" in tab_res.reply.lower()
+    assert "ctrl+t" in inp.shortcuts

@@ -1,0 +1,693 @@
+"""Sleek Apple-inspired dark-glass Settings HTML/CSS UI for Veil."""
+
+SETTINGS_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  :root {
+    --bg: #080B14;
+    --card: rgba(255, 255, 255, 0.045);
+    --card-border: rgba(255, 255, 255, 0.09);
+    --input-bg: rgba(255, 255, 255, 0.06);
+    --text: #F8FAFC;
+    --sub: #94A3B8;
+    --accent: #38BDF8;
+    --green: #34D399;
+  }
+
+  * { box-sizing: border-box; -webkit-font-smoothing: antialiased; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    font-family: "Segoe UI Variable", "Segoe UI", -apple-system, sans-serif;
+    color: var(--text);
+    overflow: hidden;
+  }
+
+  .shell {
+    width: 100%;
+    height: 100%;
+    border-radius: 22px;
+    background: linear-gradient(180deg, rgba(16, 20, 32, 0.98) 0%, rgba(9, 12, 20, 0.99) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* Header */
+  .header {
+    padding: 16px 20px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    cursor: grab;
+  }
+  .header:active { cursor: grabbing; }
+
+  .title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .orb-dot {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: conic-gradient(from 0deg, #38BDF8, #A855F7, #F472B6, #FBBF24, #38BDF8);
+    box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+
+  .close-x {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 1px solid rgba(255,255,255,0.12);
+    background: rgba(255,255,255,0.06);
+    color: #CBD5E1;
+    cursor: pointer;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .close-x:hover { background: rgba(255,255,255,0.15); color: #fff; }
+
+  /* Scroll body */
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .content::-webkit-scrollbar { width: 5px; }
+  .content::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 5px; }
+
+  .section-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #7DD3FC;
+    margin: 0 0 8px 4px;
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 16px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  /* Detected connections pills */
+  .status-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 4px 0;
+  }
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-top: 5px;
+    flex-shrink: 0;
+    background: #475569;
+  }
+  .status-dot.on {
+    background: var(--green);
+    box-shadow: 0 0 10px rgba(52, 211, 153, 0.8);
+  }
+  .status-name { font-size: 13px; font-weight: 600; color: #F1F5F9; }
+  .status-detail { font-size: 12px; color: var(--sub); line-height: 1.35; }
+
+  /* Form rows */
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    min-height: 34px;
+  }
+  .row-label {
+    font-size: 13px;
+    font-weight: 500;
+    color: #E2E8F0;
+  }
+  .row-sub {
+    font-size: 11.5px;
+    color: var(--sub);
+    margin-top: 2px;
+  }
+
+  select, input[type="text"], input[type="password"] {
+    width: 245px;
+    height: 34px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    background: var(--input-bg);
+    color: #F8FAFC;
+    font-family: inherit;
+    font-size: 12.5px;
+    padding: 0 10px;
+    outline: none;
+  }
+  select option { background: #0F172A; color: #F8FAFC; }
+  select:focus, input:focus { border-color: var(--accent); }
+
+  /* Apple Toggle Switch */
+  .switch {
+    position: relative;
+    width: 44px;
+    height: 25px;
+    flex-shrink: 0;
+  }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    cursor: pointer;
+    transition: background 200ms ease;
+  }
+  .slider::before {
+    content: "";
+    position: absolute;
+    width: 19px;
+    height: 19px;
+    left: 3px;
+    top: 3px;
+    border-radius: 50%;
+    background: #FFFFFF;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
+    transition: transform 200ms cubic-bezier(0.22, 1.25, 0.36, 1);
+  }
+  .switch input:checked + .slider {
+    background: linear-gradient(135deg, #38BDF8, #6366F1);
+  }
+  .switch input:checked + .slider::before {
+    transform: translateX(19px);
+  }
+
+  /* Footer */
+  .footer {
+    padding: 12px 20px 16px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+  }
+
+  .btn {
+    height: 36px;
+    padding: 0 18px;
+    border-radius: 11px;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid rgba(255,255,255,0.14);
+    background: rgba(255,255,255,0.06);
+    color: #E2E8F0;
+    transition: all 160ms ease;
+  }
+  .btn:hover { background: rgba(255,255,255,0.12); }
+
+  .btn-primary {
+    border: none;
+    background: linear-gradient(135deg, #38BDF8 0%, #818CF8 100%);
+    color: #06101F;
+    box-shadow: 0 6px 20px rgba(56, 189, 248, 0.35);
+  }
+  .btn-primary:hover { filter: brightness(1.08); transform: translateY(-1px); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="header" id="dragHeader">
+    <div class="title-wrap">
+      <div class="orb-dot"></div>
+      <h1>Veil Settings</h1>
+    </div>
+    <button class="close-x" id="btnClose">×</button>
+  </div>
+
+  <div class="content">
+    <div>
+      <div class="section-label">Detected AI Connections</div>
+      <div class="card" id="statusList"></div>
+    </div>
+
+    <div>
+      <div class="section-label">Agent Identity &amp; Wake Word</div>
+      <div class="card">
+        <div class="row">
+          <div>
+            <div class="row-label">Agent name</div>
+            <div class="row-sub">Default wake-up word (e.g. Veil, Jarvis, Friday)</div>
+          </div>
+          <input id="agent_name" type="text" placeholder="Veil" />
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Require wake word in standby</div>
+            <div class="row-sub" id="wakeHint">Say "Hey Veil" or "Veil open Chrome" when mic is waiting</div>
+          </div>
+          <label class="switch"><input id="wake_word_enabled" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Custom wake word override</div>
+            <div class="row-sub">Leave blank to use Agent name automatically</div>
+          </div>
+          <input id="wake_word" type="text" placeholder="Same as Agent name" />
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">AI Brain &amp; Vision Grounding</div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label">Provider</div>
+          <select id="provider">
+            <option value="auto">Auto (Codex → Antigravity → API → Ollama)</option>
+            <option value="codex">ChatGPT (Codex CLI)</option>
+            <option value="antigravity">Google Antigravity</option>
+            <option value="gemini">Google Gemini API</option>
+            <option value="openai">OpenAI API</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="ollama">Ollama (Local Vision)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label">Model override</div>
+          <input id="model" type="text" placeholder="Blank = provider default" />
+        </div>
+        <div class="row">
+          <div class="row-label">API Key</div>
+          <input id="api_key" type="password" placeholder="Optional (or GEMINI/OPENAI_API_KEY)" />
+        </div>
+        <div class="row">
+          <div class="row-label">Antigravity mode</div>
+          <select id="antigravity_mode">
+            <option value="auto">Auto</option>
+            <option value="conversation_service">ConversationService</option>
+            <option value="sdk">Python SDK</option>
+            <option value="agy_cli">agy CLI</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label">Ollama URL</div>
+          <input id="ollama_url" type="text" placeholder="http://127.0.0.1:11434" />
+        </div>
+        <div class="row">
+          <div class="row-label">Ollama model</div>
+          <input id="ollama_model" type="text" placeholder="qwen2.5vl:7b" />
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Low-Token Eco Mode</div>
+            <div class="row-sub">Shorter context, low reasoning effort &amp; compact prompts</div>
+          </div>
+          <label class="switch"><input id="low_token_mode" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Screenshot quality</div>
+            <div class="row-sub">Higher resolution helps click small icons &amp; browser buttons</div>
+          </div>
+          <select id="screenshot_quality">
+            <option value="eco">Eco (960px · Lowest tokens)</option>
+            <option value="balanced">Balanced (1280px · Crisp text &amp; fast)</option>
+            <option value="sharp">Sharp (1600px · Best small-target precision)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Set-of-Mark control badges</div>
+            <div class="row-sub">Overlay [1] [2] UIA tags on AI screenshots for exact clicking</div>
+          </div>
+          <label class="switch"><input id="use_som_overlay" type="checkbox" /><span class="slider"></span></label>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">Two-Way Voice (STT &amp; TTS)</div>
+      <div class="card">
+        <div class="row">
+          <div class="row-label">Speech-to-Text engine</div>
+          <select id="stt_engine">
+            <option value="faster-whisper">Local Whisper (faster-whisper)</option>
+            <option value="openai">OpenAI Transcribe</option>
+            <option value="gemini">Gemini Audio</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label">Whisper model</div>
+          <select id="whisper_model">
+            <option value="base">base (Fast multilingual — ~1.2s CPU)</option>
+            <option value="base.en">base.en (Ultra-fast English — ~0.62s CPU / &lt;0.15s GPU)</option>
+            <option value="distil-small.en">distil-small.en (Accurate English)</option>
+            <option value="tiny">tiny (Lightest)</option>
+            <option value="small">small (Multilingual accuracy)</option>
+            <option value="medium">medium (Heavy)</option>
+            <option value="distil-large-v3">distil-large-v3 (Best English)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label">Whisper compute device</div>
+          <select id="whisper_device">
+            <option value="auto">Auto (NVIDIA GPU CUDA → CPU)</option>
+            <option value="cuda">GPU (NVIDIA CUDA float16)</option>
+            <option value="cpu">CPU (int8)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label">Voice detection (VAD)</div>
+          <select id="vad_engine">
+            <option value="silero">Silero Neural VAD (Fast, rejects noise)</option>
+            <option value="rms">Energy RMS Gate (Classic)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">End-of-speech pause</div>
+            <div class="row-sub" id="vadPauseLabel">Wait 0.9s of silence before sending</div>
+          </div>
+          <div style="display:flex; align-items:center; gap:10px; width:245px;">
+            <input id="vad_silence_ms" type="range" min="300" max="3000" step="100" value="900" style="flex:1; accent-color:#38BDF8;" />
+            <span id="vadPauseVal" style="font-size:12px; color:#7DD3FC; min-width:44px; text-align:right;">0.9s</span>
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Voice barge-in (interrupt)</div>
+            <div class="row-sub">Stop spoken reply immediately when you start talking</div>
+          </div>
+          <label class="switch"><input id="barge_in_enabled" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Spoken replies (TTS)</div>
+            <div class="row-sub">Veil talks back naturally after each command</div>
+          </div>
+          <label class="switch"><input id="tts_enabled" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-label">Voice personality</div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <select id="tts_preset" style="width:175px;">
+              <option value="jarvis">Jarvis — Crisp British AI</option>
+              <option value="female">Ava — Warm Fluent Female</option>
+              <option value="male">Andrew — Fluent Natural Male</option>
+              <option value="custom">Custom Voice Below</option>
+            </select>
+            <button class="btn" id="btnPreviewVoice" style="height:34px; padding:0 10px;">Test</button>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-label">Voice engine</div>
+          <select id="tts_engine">
+            <option value="edge">Edge Neural (Fluent online + SAPI fallback)</option>
+            <option value="kokoro">Kokoro ONNX (Natural offline neural)</option>
+            <option value="sapi">Windows SAPI (Basic offline)</option>
+            <option value="off">Off</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label">Edge voice (if Custom)</div>
+          <select id="tts_voice">
+            <option value="en-GB-OliverNeural">Oliver (British Male / Jarvis)</option>
+            <option value="en-US-AvaNeural">Ava (Warm US Female)</option>
+            <option value="en-US-AndrewNeural">Andrew (Fluent US Male)</option>
+            <option value="en-US-BrianNeural">Brian (Clear US Male)</option>
+            <option value="en-GB-HollieNeural">Hollie (British Female)</option>
+            <option value="en-AU-WilliamMultilingualNeural">William (Australian Male)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-label">Kokoro voice (if Custom)</div>
+          <select id="kokoro_voice">
+            <option value="bm_george">bm_george (British Male / Jarvis)</option>
+            <option value="af_heart">af_heart (Natural Female)</option>
+            <option value="af_bella">af_bella (Warm Female)</option>
+            <option value="am_adam">am_adam (Natural Male)</option>
+            <option value="am_michael">am_michael (Deep Male)</option>
+            <option value="bf_emma">bf_emma (British Female)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">Screens &amp; Open Windows</div>
+      <div class="card">
+        <div class="row">
+          <div>
+            <div class="row-label">Target screen for Veil</div>
+            <div class="row-sub" id="screenSummary">Detecting connected displays &amp; open windows…</div>
+          </div>
+          <select id="target_monitor"></select>
+        </div>
+        <div id="windowsSummary" class="row-sub" style="line-height:1.45; max-height:92px; overflow-y:auto;"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">Meeting Audio, Stealth &amp; Safety</div>
+      <div class="card">
+        <div class="row">
+          <div>
+            <div class="row-label">Hear meeting / output audio</div>
+            <div class="row-sub">Capture other callers via Windows WASAPI loopback</div>
+          </div>
+          <label class="switch"><input id="listen_meeting_audio" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Meeting Stealth</div>
+            <div class="row-sub">Hide Veil from Discord, Google Meet, Zoom &amp; OBS shares</div>
+          </div>
+          <label class="switch"><input id="stealth_capture" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Start hidden in background tray</div>
+            <div class="row-sub">Open anytime with Ctrl+Space</div>
+          </div>
+          <label class="switch"><input id="start_hidden" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Action permission mode</div>
+            <div class="row-sub">Matches Antigravity: Turbo (all), Auto (risky only), or Request Review</div>
+          </div>
+          <select id="permission_mode">
+            <option value="turbo">Turbo (Run immediately, no prompts)</option>
+            <option value="auto">Auto (Confirm risky actions only)</option>
+            <option value="request_review">Request Review (Confirm every action)</option>
+          </select>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Redact PII &amp; keys in activity log</div>
+            <div class="row-sub">Mask emails, Bearer tokens &amp; API keys in saved history</div>
+          </div>
+          <label class="switch"><input id="redact_pii_in_history" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Save screenshots in Dashboard</div>
+            <div class="row-sub">Keep turn screenshots for review (turn off for privacy/speed)</div>
+          </div>
+          <label class="switch"><input id="save_screenshots_in_history" type="checkbox" /><span class="slider"></span></label>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <div class="section-label">App Updates &amp; Version</div>
+      <div class="card">
+        <div class="row">
+          <div>
+            <div class="row-label">Auto-check for updates on launch</div>
+            <div class="row-sub" id="updateStatusLine">Current version v0.1.0</div>
+          </div>
+          <label class="switch"><input id="auto_check_updates" type="checkbox" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div>
+            <div class="row-label">Update manifest / Releases URL</div>
+            <div class="row-sub">Host a JSON manifest or GitHub Releases latest API URL</div>
+          </div>
+          <input id="update_manifest_url" type="text" placeholder="https://.../update.json" />
+        </div>
+        <div class="row" style="justify-content:flex-end; gap:8px;">
+          <button class="btn" id="btnCheckUpdate">Check for Updates</button>
+          <button class="btn btn-primary" id="btnInstallUpdate" style="display:none;">Download &amp; Install Update</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <button class="btn" id="btnCancel">Cancel</button>
+    <button class="btn btn-primary" id="btnSave">Save Changes</button>
+  </div>
+</div>
+
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<script>
+let bridge = null;
+
+function hydrate(payload) {
+  const list = document.getElementById("statusList");
+  list.innerHTML = "";
+  for (const st of payload.statuses || []) {
+    const row = document.createElement("div");
+    row.className = "status-item";
+    row.innerHTML = `
+      <div class="status-dot ${st.available ? "on" : ""}"></div>
+      <div>
+        <div class="status-name">${st.name}</div>
+        <div class="status-detail">${st.detail}</div>
+      </div>`;
+    list.appendChild(row);
+  }
+
+  const c = payload.config || {};
+  for (const id of ["agent_name","wake_word","provider","model","api_key","antigravity_mode","ollama_url","ollama_model","screenshot_quality","stt_engine","whisper_model","whisper_device","vad_engine","tts_preset","tts_engine","tts_voice","kokoro_voice","permission_mode","update_manifest_url"]) {
+    const el = document.getElementById(id);
+    if (el && c[id] !== undefined) el.value = c[id];
+  }
+  updateWakeHint();
+  const vadEl = document.getElementById("vad_silence_ms");
+  if (vadEl) {
+    vadEl.value = c.vad_silence_ms || 900;
+    updateVadLabel(vadEl.value);
+  }
+  for (const id of ["wake_word_enabled","low_token_mode","use_som_overlay","barge_in_enabled","tts_enabled","listen_meeting_audio","stealth_capture","start_hidden","redact_pii_in_history","save_screenshots_in_history","auto_check_updates"]) {
+    const el = document.getElementById(id);
+    if (el) el.checked = !!c[id];
+  }
+  if (payload.app_version) {
+    setUpdateStatus(`Current version v${payload.app_version}`, false);
+  }
+
+  const displays = payload.displays || [];
+  const windows = payload.windows || [];
+  const monSel = document.getElementById("target_monitor");
+  monSel.innerHTML = "";
+  for (const d of displays) {
+    const opt = document.createElement("option");
+    opt.value = String(d.index);
+    opt.textContent = d.name;
+    monSel.appendChild(opt);
+  }
+  if (!displays.length) {
+    const opt = document.createElement("option");
+    opt.value = "1";
+    opt.textContent = "Display 1 (Primary)";
+    monSel.appendChild(opt);
+  }
+  monSel.value = String(c.target_monitor || 1);
+  document.getElementById("screenSummary").textContent =
+    `${displays.length} screen${displays.length === 1 ? "" : "s"} · ${windows.length} open window${windows.length === 1 ? "" : "s"}`;
+  document.getElementById("windowsSummary").innerHTML = windows
+    .slice(0, 12)
+    .map(w => `• [Display ${w.monitor}] ${w.title.replace(/</g, "&lt;")}`)
+    .join("<br>");
+}
+
+function updateWakeHint() {
+  const custom = (document.getElementById("wake_word").value || "").trim();
+  const name = (document.getElementById("agent_name").value || "").trim() || "Veil";
+  const ww = custom || name;
+  document.getElementById("wakeHint").textContent = `Say "Hey ${ww}" or "${ww} open Chrome" when mic is in standby`;
+}
+document.getElementById("agent_name").addEventListener("input", updateWakeHint);
+document.getElementById("wake_word").addEventListener("input", updateWakeHint);
+
+function updateVadLabel(ms) {
+  const sec = (Number(ms) / 1000).toFixed(1);
+  document.getElementById("vadPauseVal").textContent = `${sec}s`;
+  document.getElementById("vadPauseLabel").textContent = `Wait ${sec}s (${ms} ms) of silence before sending`;
+}
+document.getElementById("vad_silence_ms").addEventListener("input", (e) => updateVadLabel(e.target.value));
+
+function collect() {
+  const data = {};
+  for (const id of ["agent_name","wake_word","provider","model","api_key","antigravity_mode","ollama_url","ollama_model","screenshot_quality","stt_engine","whisper_model","whisper_device","vad_engine","tts_preset","tts_engine","tts_voice","kokoro_voice","permission_mode","update_manifest_url"]) {
+    data[id] = document.getElementById(id).value;
+  }
+  data.vad_silence_ms = Number(document.getElementById("vad_silence_ms").value || 900);
+  data.target_monitor = Number(document.getElementById("target_monitor").value || 1);
+  for (const id of ["wake_word_enabled","low_token_mode","use_som_overlay","barge_in_enabled","tts_enabled","listen_meeting_audio","stealth_capture","start_hidden","redact_pii_in_history","save_screenshots_in_history","auto_check_updates"]) {
+    data[id] = document.getElementById(id).checked;
+  }
+  return data;
+}
+
+function setUpdateStatus(text, canInstall) {
+  const el = document.getElementById("updateStatusLine");
+  if (el) el.textContent = text || "";
+  const btn = document.getElementById("btnInstallUpdate");
+  if (btn) btn.style.display = canInstall ? "inline-flex" : "none";
+}
+
+document.getElementById("btnClose").addEventListener("click", () => bridge && bridge.on_cancel());
+document.getElementById("btnCancel").addEventListener("click", () => bridge && bridge.on_cancel());
+document.getElementById("btnSave").addEventListener("click", () => bridge && bridge.on_save(JSON.stringify(collect())));
+document.getElementById("btnPreviewVoice").addEventListener("click", () => bridge && bridge.on_preview_voice(JSON.stringify(collect())));
+document.getElementById("btnCheckUpdate").addEventListener("click", () => {
+  setUpdateStatus("Checking for updates…", false);
+  bridge && bridge.on_check_updates(document.getElementById("update_manifest_url").value || "");
+});
+document.getElementById("btnInstallUpdate").addEventListener("click", () => {
+  setUpdateStatus("Downloading & verifying update…", false);
+  bridge && bridge.on_install_update();
+});
+
+let dragging = false, lx = 0, ly = 0;
+document.getElementById("dragHeader").addEventListener("mousedown", (e) => {
+  if (e.target.closest("button")) return;
+  dragging = true; lx = e.screenX; ly = e.screenY;
+});
+window.addEventListener("mousemove", (e) => {
+  if (!dragging || !bridge) return;
+  const dx = e.screenX - lx, dy = e.screenY - ly;
+  lx = e.screenX; ly = e.screenY;
+  if (dx || dy) bridge.on_drag(dx, dy);
+});
+window.addEventListener("mouseup", () => { dragging = false; });
+
+new QWebChannel(qt.webChannelTransport, (channel) => {
+  bridge = channel.objects.settingsBridge;
+  bridge.on_ready();
+});
+</script>
+</body>
+</html>
+"""

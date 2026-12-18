@@ -1,0 +1,962 @@
+"""Main Veil application coordinator: global hotkey, tray icon, mic + meeting audio, TTS, and agent worker."""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import threading
+import time
+from ctypes import wintypes
+
+from PySide6.QtCore import QAbstractNativeEventFilter, QObject, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+from .. import __version__
+from ..config import VeilConfig
+from ..connectors.router import AgentRouter, ExecutionResult
+from ..history import ActivityStore
+from ..resources import find_brand_icon
+from ..updater import check_for_update, download_installer, launch_installer_detached
+from ..voice.audio import LoopbackRecorder, MicRecorder
+from ..voice.stt import SpeechToText, StreamingDictationStabilizer
+from ..voice.tts import TextToSpeech
+from ..voice.wake import match_wake_word
+from ..win32.dpi import ensure_dpi_aware
+from .approval import ApprovalDialog
+from .bar import FloatingBar
+from .dashboard import DashboardDialog
+from .meet_window import MeetWindow
+from .overlay import StealthOverlay
+from .settings import SettingsDialog
+
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
+HOTKEY_ID = 0x5645  # "VE"
+
+
+class _WinHotkeyFilter(QAbstractNativeEventFilter):
+    """Catches global Win32 WM_HOTKEY events even when Veil is hidden in the background tray."""
+
+    def __init__(self, on_trigger) -> None:
+        super().__init__()
+        self._on_trigger = on_trigger
+
+    def nativeEventFilter(self, event_type, message):  # noqa: N802
+        if event_type in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
+                self._on_trigger()
+                return True, 0
+        return False, 0
+
+
+class _Bridge(QObject):
+    """Thread-safe signals from audio/worker threads back to the Qt main thread."""
+
+    audio_level = Signal(float)
+    speech_started = Signal()
+    partial_transcript = Signal(int, str)
+    utterance_ready = Signal(bytes)
+    meeting_utterance_ready = Signal(bytes)
+    meeting_caption = Signal(str)
+    mic_error = Signal(str)
+    thinking_changed = Signal(bool, str)
+    status_text = Signal(str)
+    task_finished = Signal(object, str)  # ExecutionResult | None, error_str
+    speaking_changed = Signal(bool, str)
+    statuses_loaded = Signal(object, object, object)  # statuses, displays, windows
+    request_approval = Signal(str, object, object)  # description, event, result_box
+    wake_activated = Signal(bool)  # True = speak short ready cue
+    meet_heard = Signal(str)
+    meet_status = Signal(str, bool)
+    meet_answer_ready = Signal(str, str)
+    update_checked = Signal(object, str, bool)  # UpdateInfo | None, message, silent_auto
+    update_downloaded = Signal(object, str)  # Path | None, error
+
+
+def _create_tray_icon() -> QIcon:
+    brand = find_brand_icon()
+    if brand is not None:
+        ic = QIcon(str(brand))
+        if not ic.isNull():
+            return ic
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor("#0F172A"))
+    p.setPen(QPen(QColor("#38BDF8"), 5))
+    p.drawEllipse(6, 6, 52, 52)
+    p.setBrush(QColor("#38BDF8"))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(23, 23, 18, 18)
+    p.end()
+    return QIcon(pix)
+
+
+class VeilApplication:
+    """Runs Veil with System Tray, global hotkey, stealth windows, two-way voice, meeting ear, and AI router."""
+
+    def __init__(self, argv: list[str] | None = None, warmup: bool = True) -> None:
+        ensure_dpi_aware()
+        self.qt_app = QApplication.instance() or QApplication(argv or sys.argv)
+        self.qt_app.setQuitOnLastWindowClosed(False)
+        self.qt_app.setApplicationName("Veil")
+        self._app_icon = _create_tray_icon()
+        self.qt_app.setWindowIcon(self._app_icon)
+
+        self.config = VeilConfig.load()
+        self.bridge = _Bridge()
+        self.activity_store = ActivityStore()
+        self._shutting_down = False
+
+        self.overlay = StealthOverlay(
+            stealth_enabled=self.config.stealth_capture,
+            monitor_index=self.config.target_monitor,
+        )
+        self.dashboard = DashboardDialog(
+            self.activity_store,
+            stealth_enabled=self.config.stealth_capture,
+            agent_name=self.config.agent_name,
+        )
+        self.meet_win = MeetWindow(
+            stealth_enabled=self.config.stealth_capture,
+            monitor_index=self.config.target_monitor,
+            agent_name=self.config.agent_name,
+        )
+        self.settings_win = SettingsDialog(self.config, [])
+        self.settings_win.saved.connect(self._apply_saved_settings)
+        self.settings_win.preview_voice.connect(self._preview_voice)
+        self.settings_win.check_updates.connect(lambda url: self.check_updates(manifest_url=url, silent_auto=False))
+        self.settings_win.install_update.connect(self.install_pending_update)
+        self._pending_update = None
+        self.bar = FloatingBar(
+            stealth_enabled=self.config.stealth_capture,
+            tts_enabled=self.config.tts_enabled and self.config.tts_engine != "off",
+            meeting_audio_enabled=self.config.listen_meeting_audio,
+            dictation_enabled=self.config.dictation_mode,
+            agent_name=self.config.agent_name,
+        )
+        self.bar.place_at(self.config.bar_x, self.config.bar_y, monitor_index=self.config.target_monitor)
+
+        self.stt = SpeechToText(
+            engine=self.config.stt_engine,
+            model_size=self.config.whisper_model,
+            device=self.config.whisper_device,
+            api_key=self.config.resolve_api_key(self.config.stt_engine),
+            agent_name=self.config.agent_name,
+        )
+        self.tts = TextToSpeech(
+            enabled=self.config.tts_enabled,
+            engine=self.config.tts_engine,
+            preset=self.config.tts_preset,
+            voice=self.config.tts_voice,
+            kokoro_voice=self.config.kokoro_voice,
+            rate=self.config.tts_rate,
+            on_speaking_change=lambda speaking, text: self._safe_emit(self.bridge.speaking_changed, speaking, text),
+        )
+        self.mic = MicRecorder(
+            on_utterance=lambda data: self._safe_emit(self.bridge.utterance_ready, data),
+            on_speech_start=lambda: self._safe_emit(self.bridge.speech_started),
+            on_level=lambda lvl: self._safe_emit(self.bridge.audio_level, lvl),
+            on_error=lambda err: self._safe_emit(self.bridge.mic_error, err),
+            on_partial_pcm=self._on_partial_pcm,
+            rms_threshold=self.config.vad_rms_threshold,
+            silence_ms=self.config.vad_silence_ms,
+            use_silero=(self.config.vad_engine == "silero"),
+        )
+        self.loopback = LoopbackRecorder(
+            on_utterance=lambda data: self._safe_emit(self.bridge.meeting_utterance_ready, data),
+            on_error=lambda err: self._safe_emit(self.bridge.mic_error, err),
+        )
+        self.router = AgentRouter(
+            config=self.config,
+            confirm_callback=self._confirm_from_worker,
+            status_callback=lambda msg: self._safe_emit(self.bridge.thinking_changed, True, msg),
+            activity_store=self.activity_store,
+        )
+
+        self._busy = False
+        self._streaming_stt_busy = False
+        self._dictation_seq = 0
+        self._dictation_stabilizer = StreamingDictationStabilizer()
+        self._meeting_transcribing = False
+        self._meet_answering = False
+        self._last_meet_question = ""
+        self._wake_active_until = 0.0
+        self._last_applied_monitor = self.config.target_monitor
+        self._hotkey_registered = False
+        self._hotkey_filter = _WinHotkeyFilter(self.toggle_bar_visibility)
+        self.qt_app.installNativeEventFilter(self._hotkey_filter)
+
+        self._wake_timer = QTimer(self.qt_app)
+        self._wake_timer.setInterval(1000)
+        self._wake_timer.timeout.connect(self._check_wake_timeout)
+        self._wake_timer.start()
+
+        self._connect_signals()
+        self._setup_tray()
+        self._register_global_hotkey()
+
+        self.qt_app.aboutToQuit.connect(self.cleanup)
+
+        if self.config.listen_meeting_audio:
+            self.loopback.start()
+            if self.loopback.is_running:
+                self.meet_win.show()
+        if not self.config.start_hidden:
+            self.bar.show()
+        # Pre-warm Whisper and Codex concurrently in background so the first command has zero cold-start lag.
+        if warmup:
+            self._warmup_background()
+            if self.config.auto_check_updates and self.config.update_manifest_url:
+                self.check_updates(self.config.update_manifest_url, silent_auto=True)
+
+    def _safe_emit(self, signal, *args) -> None:
+        if getattr(self, "_shutting_down", False):
+            return
+        try:
+            signal.emit(*args)
+        except RuntimeError:
+            pass
+
+    def _warmup_background(self) -> None:
+        threading.Thread(target=self.stt.warmup, daemon=True).start()
+        threading.Thread(target=self.router.warmup, daemon=True).start()
+
+    def _connect_signals(self) -> None:
+        self.bar.submit_command.connect(self._run_text_command)
+        self.bar.toggle_voice.connect(self.toggle_voice)
+        self.bar.toggle_dictation.connect(lambda: self.toggle_dictation())
+        self.bar.toggle_meeting_audio.connect(self.toggle_meeting_audio)
+        self.bar.toggle_stealth.connect(self.toggle_stealth)
+        self.bar.toggle_tts.connect(self.toggle_tts)
+        self.bar.open_dashboard.connect(self.open_dashboard)
+        self.bar.open_settings.connect(self.open_settings)
+        self.bar.hide_to_background.connect(self.hide_bar)
+        self.bar.cancel_task.connect(self.cancel_active_task)
+        self.bar.new_task_requested.connect(self._on_new_task)
+        self.bar.quit_requested.connect(self.quit_completely)
+        self.bar.position_changed.connect(self._save_bar_position)
+        self.dashboard.send_message.connect(self._run_text_command)
+        self.dashboard.new_chat_requested.connect(self.router.reset_session)
+        self.meet_win.ask_question.connect(self._run_meet_question)
+        self.meet_win.quit_requested.connect(self.quit_completely)
+
+        self.bridge.audio_level.connect(self.bar.set_audio_level)
+        self.bridge.speech_started.connect(self._on_speech_started)
+        self.bridge.partial_transcript.connect(self._on_partial_transcript)
+        self.bridge.utterance_ready.connect(self._on_utterance_ready)
+        self.bridge.meeting_utterance_ready.connect(self._on_meeting_utterance_ready)
+        self.bridge.meeting_caption.connect(self.bar.show_meeting_caption)
+        self.bridge.mic_error.connect(self._on_mic_error)
+        self.bridge.thinking_changed.connect(self.bar.set_thinking)
+        self.bridge.status_text.connect(self.bar.show_reply)
+        self.bridge.task_finished.connect(self._on_task_finished)
+        self.bridge.speaking_changed.connect(self._on_speaking_changed)
+        self.bridge.statuses_loaded.connect(self.settings_win.update_statuses)
+        self.bridge.request_approval.connect(self._show_approval_dialog)
+        self.bridge.wake_activated.connect(self._on_wake_activated)
+        self.bridge.meet_heard.connect(self.meet_win.set_heard)
+        self.bridge.meet_status.connect(self.meet_win.set_status)
+        self.bridge.meet_answer_ready.connect(self.meet_win.show_answer)
+        self.bridge.update_checked.connect(self._on_update_checked)
+        self.bridge.update_downloaded.connect(self._on_update_downloaded)
+
+    def _setup_tray(self) -> None:
+        self.tray = QSystemTrayIcon(self._app_icon, self.qt_app)
+        self.tray.setToolTip("Veil — Voice & Vision Desktop Agent")
+        menu = QMenu()
+
+        show_act = QAction("Show / Hide Bar (Ctrl+Space)", menu)
+        show_act.triggered.connect(self.toggle_bar_visibility)
+
+        voice_act = QAction("Toggle Microphone", menu)
+        voice_act.triggered.connect(self.toggle_voice)
+
+        self.dictation_action = QAction("Live Dictation (Type as you speak)", menu)
+        self.dictation_action.setCheckable(True)
+        self.dictation_action.setChecked(self.config.dictation_mode)
+        self.dictation_action.triggered.connect(lambda: self.toggle_dictation())
+
+        self.meeting_action = QAction("Hear Meeting / Output Audio", menu)
+        self.meeting_action.setCheckable(True)
+        self.meeting_action.setChecked(self.config.listen_meeting_audio)
+        self.meeting_action.triggered.connect(self.toggle_meeting_audio)
+
+        self.stealth_action = QAction("Meeting Stealth (Hide in Discord/Meet)", menu)
+        self.stealth_action.setCheckable(True)
+        self.stealth_action.setChecked(self.config.stealth_capture)
+        self.stealth_action.triggered.connect(self.toggle_stealth)
+
+        self.tts_action = QAction("Spoken Replies (TTS)", menu)
+        self.tts_action.setCheckable(True)
+        self.tts_action.setChecked(self.config.tts_enabled and self.config.tts_engine != "off")
+        self.tts_action.triggered.connect(self.toggle_tts)
+
+        dash_act = QAction("Activity Dashboard…", menu)
+        dash_act.triggered.connect(self.open_dashboard)
+
+        settings_act = QAction("Settings…", menu)
+        settings_act.triggered.connect(self.open_settings)
+
+        updates_act = QAction("Check for Updates…", menu)
+        updates_act.triggered.connect(self._tray_check_updates)
+
+        quit_act = QAction("Quit Veil", menu)
+        quit_act.triggered.connect(self.quit_completely)
+
+        menu.addAction(show_act)
+        menu.addAction(voice_act)
+        menu.addAction(self.dictation_action)
+        menu.addAction(self.meeting_action)
+        menu.addSeparator()
+        menu.addAction(self.stealth_action)
+        menu.addAction(self.tts_action)
+        menu.addSeparator()
+        menu.addAction(dash_act)
+        menu.addAction(settings_act)
+        menu.addAction(updates_act)
+        menu.addAction(quit_act)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda reason: self.toggle_bar_visibility()
+            if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+            else None
+        )
+        self.tray.show()
+
+    def _register_global_hotkey(self) -> None:
+        user32 = getattr(ctypes, "windll", None)
+        if user32 is None:
+            return
+        for mods in (MOD_CONTROL | MOD_NOREPEAT, MOD_ALT | MOD_NOREPEAT):
+            if user32.user32.RegisterHotKey(None, HOTKEY_ID, mods, VK_SPACE):
+                self._hotkey_registered = True
+                return
+
+    def toggle_bar_visibility(self) -> None:
+        if self.bar.isVisible() and self.bar.current_mode in ("popover", "reply"):
+            self.hide_bar()
+        else:
+            self.router.note_foreground_window()
+            self.bar.show()
+            self.bar.raise_()
+            self.bar.focus_input()
+
+    def hide_bar(self) -> None:
+        self.overlay.clear_all()
+        self.router.clear_numbered_controls()
+        self.bar.collapse_to_island()
+        self.bar.hide()
+
+    def _save_bar_position(self, x: int, y: int) -> None:
+        self.config.bar_x = x
+        self.config.bar_y = y
+        self.config.save()
+
+    def toggle_stealth(self) -> None:
+        new_val = not self.config.stealth_capture
+        self.config.stealth_capture = new_val
+        self.config.save()
+        self.bar.set_stealth_state(new_val)
+        self.overlay.set_stealth(new_val)
+        self.dashboard.set_stealth(new_val)
+        self.meet_win.set_stealth(new_val)
+        self.stealth_action.setChecked(new_val)
+        self.bar.show_reply("Meeting stealth ON (hidden from screen share)." if new_val else "Meeting stealth OFF.")
+
+    def open_dashboard(self) -> None:
+        self.dashboard.set_stealth(self.config.stealth_capture)
+        self.dashboard.show()
+        self.dashboard.raise_()
+        self.dashboard.activateWindow()
+        self.dashboard.refresh()
+
+    def toggle_meeting_audio(self) -> None:
+        new_val = not self.loopback.is_running
+        self.config.listen_meeting_audio = new_val
+        self.config.save()
+        if new_val:
+            self.loopback.start()
+            self.bar.set_meeting_audio_state(True)
+            self.meeting_action.setChecked(True)
+            self.meet_win.set_stealth(self.config.stealth_capture)
+            self.meet_win.show()
+            self.bar.show_reply("Meet Copilot active (using MEET_AGENT.md).")
+        else:
+            self.loopback.stop()
+            self.bar.set_meeting_audio_state(False)
+            self.meeting_action.setChecked(False)
+            self.bar.show_meeting_caption("")
+            self.meet_win.hide()
+            self.bar.show_reply("Stopped Meet Copilot & output audio.")
+
+    def toggle_tts(self) -> None:
+        currently_on = self.config.tts_enabled and self.config.tts_engine != "off"
+        new_val = not currently_on
+        self.config.tts_enabled = new_val
+        if new_val and self.config.tts_engine == "off":
+            self.config.tts_engine = "edge"
+        self.config.save()
+        self.tts.configure(
+            enabled=self.config.tts_enabled,
+            engine=self.config.tts_engine,
+            preset=self.config.tts_preset,
+            voice=self.config.tts_voice,
+            kokoro_voice=self.config.kokoro_voice,
+            rate=self.config.tts_rate,
+        )
+        self.bar.set_tts_state(new_val)
+        self.tts_action.setChecked(new_val)
+        if not new_val:
+            self.tts.stop()
+
+    def toggle_dictation(self, enable: bool | None = None) -> None:
+        new_val = (not self.config.dictation_mode) if enable is None else bool(enable)
+        self.config.dictation_mode = new_val
+        self.config.save()
+        self._dictation_stabilizer.reset()
+        self.bar.set_dictation_state(new_val)
+        self.dictation_action.setChecked(new_val)
+        if new_val and not self.mic.is_running:
+            self.toggle_voice()
+        self.bar.show_live_transcript("")
+        self.bar.show_reply(
+            "Live dictation ON — words type directly at your cursor as you speak."
+            if new_val
+            else "Live dictation OFF."
+        )
+
+    def toggle_voice(self) -> None:
+        if self.mic.is_running:
+            self.mic.stop()
+            self._wake_active_until = 0.0
+            self.bar.set_mic_active(False)
+            self.bar.set_listening(False)
+        else:
+            self.tts.stop()
+            self.mic.start()
+            if self.mic.is_running:
+                self.bar.set_mic_active(True)
+                self._wake_active_until = time.monotonic() + float(self.config.wake_grace_sec)
+                self.bar.set_listening(True)
+
+    def _is_awake(self) -> bool:
+        return (not self.config.wake_word_enabled) or (time.monotonic() <= self._wake_active_until)
+
+    def _check_wake_timeout(self) -> None:
+        if (
+            self.mic.is_running
+            and self.config.wake_word_enabled
+            and not self._busy
+            and self.bar._listening
+            and time.monotonic() > self._wake_active_until
+        ):
+            self.bar.set_listening(False)
+
+    def _on_wake_activated(self, speak_cue: bool) -> None:
+        self._wake_active_until = time.monotonic() + float(self.config.wake_grace_sec)
+        self.bar.set_listening(True)
+        if speak_cue:
+            self.tts.speak("Yes?")
+
+    def cancel_active_task(self) -> None:
+        self.tts.stop()
+        self.router.cancel_active()
+        self._busy = False
+        self.bar.set_thinking(False)
+        self.dashboard.set_busy(False)
+
+    def _gather_screen_info(self) -> tuple[list[dict], list[dict]]:
+        displays = self.router.screen.list_displays()
+        raw_windows = self.router.uia.list_open_windows()
+        disp_dicts = [
+            {
+                "index": d.index,
+                "name": d.name,
+                "left": d.left,
+                "top": d.top,
+                "width": d.width,
+                "height": d.height,
+            }
+            for d in displays
+        ]
+        win_dicts = []
+        for w in raw_windows:
+            cx = w.left + w.width // 2
+            cy = w.top + w.height // 2
+            mon_idx = 1
+            for d in displays:
+                if d.left <= cx < d.left + d.width and d.top <= cy < d.top + d.height:
+                    mon_idx = d.index
+                    break
+            win_dicts.append({"title": w.title, "monitor": mon_idx})
+        return disp_dicts, win_dicts
+
+    def open_settings(self) -> None:
+        displays, windows = self._gather_screen_info()
+        self.settings_win.set_config_and_statuses(
+            self.config,
+            self.settings_win._statuses,
+            displays=displays,
+            windows=windows,
+        )
+        self.settings_win.show()
+        self.settings_win.raise_()
+        self.settings_win.activateWindow()
+
+        def _bg():
+            if getattr(self, "_shutting_down", False):
+                return
+            statuses = self.router.all_provider_statuses()
+            d2, w2 = self._gather_screen_info()
+            self._safe_emit(self.bridge.statuses_loaded, statuses, d2, w2)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _apply_saved_settings(self, updated: VeilConfig) -> None:
+        prev_monitor = getattr(self, "_last_applied_monitor", self.config.target_monitor)
+        self.config = updated
+        if self.config.target_monitor != prev_monitor:
+            self.bar.place_on_monitor(self.config.target_monitor)
+            self.overlay.set_target_monitor(self.config.target_monitor)
+            self.meet_win.set_target_monitor(self.config.target_monitor)
+            self.config.bar_x = self.bar.x()
+            self.config.bar_y = self.bar.y()
+        self._last_applied_monitor = self.config.target_monitor
+        self.config.save()
+        self.router.update_config(self.config)
+        self.bar.set_agent_name(self.config.agent_name)
+        self.meet_win.set_agent_name(self.config.agent_name)
+        self.dashboard.set_agent_name(self.config.agent_name)
+        self.mic.set_vad_options(
+            silence_ms=self.config.vad_silence_ms,
+            use_silero=(self.config.vad_engine == "silero"),
+        )
+        self.stt.configure(
+            self.config.stt_engine,
+            self.config.whisper_model,
+            self.config.whisper_device,
+            self.config.resolve_api_key(self.config.stt_engine),
+            agent_name=self.config.agent_name,
+        )
+        self.tts.configure(
+            self.config.tts_enabled,
+            self.config.tts_engine,
+            self.config.tts_preset,
+            self.config.tts_voice,
+            self.config.kokoro_voice,
+            self.config.tts_rate,
+        )
+        if self.config.listen_meeting_audio and not self.loopback.is_running:
+            self.loopback.start()
+            if self.loopback.is_running:
+                self.meet_win.show()
+        elif not self.config.listen_meeting_audio and self.loopback.is_running:
+            self.loopback.stop()
+            self.bar.show_meeting_caption("")
+            self.meet_win.hide()
+        self.bar.set_meeting_audio_state(self.loopback.is_running)
+        self.meeting_action.setChecked(self.loopback.is_running)
+        self.bar.set_stealth_state(self.config.stealth_capture)
+        self.overlay.set_stealth(self.config.stealth_capture)
+        self.dashboard.set_stealth(self.config.stealth_capture)
+        self.meet_win.set_stealth(self.config.stealth_capture)
+        self.stealth_action.setChecked(self.config.stealth_capture)
+        tts_on = self.config.tts_enabled and self.config.tts_engine != "off"
+        self.bar.set_tts_state(tts_on)
+        self.tts_action.setChecked(tts_on)
+
+    def _preview_voice(self, data: dict) -> None:
+        preset = str(data.get("tts_preset") or "jarvis")
+        engine = str(data.get("tts_engine") or "edge")
+        voice = str(data.get("tts_voice") or "en-GB-OliverNeural")
+        kokoro = str(data.get("kokoro_voice") or "bm_george")
+        if engine == "off":
+            engine = "edge"
+        self.tts.configure(True, engine, preset, voice, kokoro, self.config.tts_rate)
+        sample = {
+            "jarvis": "Good evening. All systems are online and ready for your command.",
+            "female": "Hey! I'm Ava. Let me know what you'd like me to do on your screen.",
+            "male": "Hey there, I'm Andrew. Ready whenever you are.",
+        }.get(preset, "Hello, this is Veil speaking with your selected voice.")
+        self.tts.speak(sample)
+
+    def _on_speech_started(self) -> None:
+        # True <200ms voice barge-in: stop TTS playback immediately when the user speaks
+        self.tts.stop()
+        if self._is_awake():
+            self._wake_active_until = time.monotonic() + float(self.config.wake_grace_sec)
+            self.bar.set_listening(True)
+
+    def _on_speaking_changed(self, speaking: bool, text: str) -> None:
+        self.bar.set_speaking(speaking, text)
+        if self.mic.is_running:
+            self.mic.set_speaking_guard(speaking, allow_barge_in=self.config.barge_in_enabled)
+        if self.loopback.is_running:
+            self.loopback.set_paused(speaking)
+
+    def _on_mic_error(self, msg: str) -> None:
+        if msg.startswith("Meeting audio"):
+            self.bar.set_meeting_audio_state(False)
+            self.meeting_action.setChecked(False)
+        else:
+            self.bar.set_mic_active(False)
+            self.bar.set_listening(False)
+        self.bar.show_reply(msg)
+
+    def _on_partial_pcm(self, pcm_bytes: bytes, seq: int) -> None:
+        if (
+            getattr(self, "_shutting_down", False)
+            or self._streaming_stt_busy
+            or self._busy
+            or not getattr(self.config, "streaming_stt", True)
+        ):
+            return
+        self._streaming_stt_busy = True
+
+        def _stream_stt() -> None:
+            try:
+                text = self.stt.transcribe_pcm(pcm_bytes, urgent=False)
+                if text:
+                    self._safe_emit(self.bridge.partial_transcript, seq, text)
+            except Exception:
+                pass
+            finally:
+                self._streaming_stt_busy = False
+
+        threading.Thread(target=_stream_stt, daemon=True).start()
+
+    def _on_partial_transcript(self, seq: int, text: str) -> None:
+        if not text:
+            return
+        if seq != self._dictation_seq:
+            self._dictation_seq = seq
+            self._dictation_stabilizer.reset()
+        self.bar.show_live_transcript(text)
+        if self.config.dictation_mode:
+            low = text.strip().lower().rstrip(".!?,")
+            if low in {"stop dictation", "dictation off", "disable dictation", "stop dictating"}:
+                return
+            delta = self._dictation_stabilizer.push_partial(text)
+            if delta:
+                try:
+                    self.router.input.type_text(delta)
+                except Exception:
+                    pass
+
+    def _on_utterance_ready(self, wav_bytes: bytes) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self.dashboard.set_busy(True, "Listening…")
+        if self._is_awake():
+            self.bar.set_thinking(True, "Looking into it…")
+        threading.Thread(target=self._worker_voice, args=(wav_bytes,), daemon=True).start()
+
+    def _on_meeting_utterance_ready(self, wav_bytes: bytes) -> None:
+        if self._meeting_transcribing:
+            return
+        self._meeting_transcribing = True
+        threading.Thread(target=self._worker_meeting_audio, args=(wav_bytes,), daemon=True).start()
+
+    @staticmethod
+    def _should_auto_answer_meet(transcript: str) -> bool:
+        words = transcript.split()
+        if "?" in transcript and len(words) >= 3:
+            return True
+        if len(words) >= 5:
+            return True
+        return False
+
+    def _run_meet_question(self, text: str) -> None:
+        q = text.strip()
+        if not q or self._meet_answering:
+            return
+        self._meet_answering = True
+        self.bridge.meet_heard.emit(q)
+        self.bridge.meet_status.emit("Answering…", True)
+        threading.Thread(target=self._worker_meet_qa, args=(q,), daemon=True).start()
+
+    def _worker_meet_qa(self, question: str) -> None:
+        try:
+            ans = self.router.answer_meet_question(question)
+            if ans:
+                self._safe_emit(self.bridge.meet_answer_ready, question, ans)
+            else:
+                self._safe_emit(self.bridge.meet_status, "Listening Audio", False)
+        except Exception as exc:
+            self._safe_emit(self.bridge.meet_answer_ready, question, f"**Answer:** Could not generate quick answer ({exc}).")
+        finally:
+            self._meet_answering = False
+
+    def _worker_meeting_audio(self, wav_bytes: bytes) -> None:
+        try:
+            transcript = self.stt.transcribe(
+                wav_bytes,
+                initial_prompt="Meeting or technical interview speaker question on system audio.",
+            )
+            if transcript:
+                self.router.add_meeting_transcript(transcript)
+                self.activity_store.add(
+                    "Meeting",
+                    "WASAPI Loopback",
+                    transcript,
+                    "(Captured in Meet Mode)",
+                    redact=self.config.redact_pii_in_history,
+                    save_screenshot=False,
+                )
+                self._safe_emit(self.bridge.meeting_caption, transcript)
+                self._safe_emit(self.bridge.meet_heard, transcript)
+                if (
+                    self.config.listen_meeting_audio
+                    and not self._meet_answering
+                    and transcript != self._last_meet_question
+                    and self._should_auto_answer_meet(transcript)
+                ):
+                    self._last_meet_question = transcript
+                    self._meet_answering = True
+                    self._safe_emit(self.bridge.meet_status, "Answering…", True)
+                    threading.Thread(target=self._worker_meet_qa, args=(transcript,), daemon=True).start()
+        except Exception:
+            pass
+        finally:
+            self._meeting_transcribing = False
+
+    def _on_new_task(self) -> None:
+        self.router.reset_session()
+        self.bar.show_reply("Started a new task session. Memory cleared.")
+
+    def _tray_check_updates(self) -> None:
+        self.open_settings()
+        self.check_updates(self.config.update_manifest_url, silent_auto=False)
+
+    def check_updates(self, manifest_url: str = "", silent_auto: bool = False) -> None:
+        url = (manifest_url or self.config.update_manifest_url or "").strip()
+        if not url:
+            if not silent_auto:
+                self.settings_win.set_update_status(
+                    f"v{__version__} · Set an Update Manifest URL first to enable remote updates.", False
+                )
+            return
+
+        def _worker() -> None:
+            try:
+                info = check_for_update(url, current_version=__version__)
+                self._safe_emit(self.bridge.update_checked, info, "", silent_auto)
+            except Exception as exc:
+                self._safe_emit(self.bridge.update_checked, None, str(exc), silent_auto)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_checked(self, info, error: str, silent_auto: bool) -> None:
+        if error:
+            if not silent_auto:
+                self.settings_win.set_update_status(f"Update check failed: {error}", False)
+            return
+        if info is None:
+            if not silent_auto:
+                self.settings_win.set_update_status(f"Up to date (v{__version__}).", False)
+            return
+        self._pending_update = info
+        msg = f"Update available: v{info.version} (current v{__version__})"
+        self.settings_win.set_update_status(msg, True)
+        if not self.settings_win.isVisible() and self.bar.isVisible():
+            self.bar.show_reply(f"{msg}. Open Settings → App Updates to install.")
+
+    def install_pending_update(self) -> None:
+        info = self._pending_update
+        if info is None:
+            return
+
+        def _dl() -> None:
+            try:
+                path = download_installer(info)
+                self._safe_emit(self.bridge.update_downloaded, path, "")
+            except Exception as exc:
+                self._safe_emit(self.bridge.update_downloaded, None, str(exc))
+
+        threading.Thread(target=_dl, daemon=True).start()
+
+    def _on_update_downloaded(self, path, error: str) -> None:
+        if error or path is None:
+            self.settings_win.set_update_status(f"Download failed: {error}", self._pending_update is not None)
+            return
+        self.settings_win.set_update_status("Launching installer and restarting Veil…", False)
+        launch_installer_detached(path, silent=True)
+        self.quit_completely()
+
+    def quit_completely(self) -> None:
+        self.cleanup()
+        self.bar.close()
+        self.overlay.close()
+        self.meet_win.close()
+        self.tray.hide()
+        self.qt_app.quit()
+
+    def _run_text_command(self, text: str) -> None:
+        if self._busy:
+            return
+        self.tts.stop()
+        self.router.note_foreground_window()
+        self._busy = True
+        self.bar.set_thinking(True, "Looking into it…")
+        self.dashboard.set_busy(True, f"Running: {text[:36]}")
+        threading.Thread(target=self._worker_text, args=(text,), daemon=True).start()
+
+    def _worker_voice(self, wav_bytes: bytes) -> None:
+        try:
+            transcript = self.stt.transcribe(wav_bytes)
+            if not transcript:
+                if self.config.dictation_mode:
+                    self._dictation_stabilizer.reset()
+                    self._safe_emit(self.bridge.task_finished, ExecutionResult(reply=""), "")
+                elif self._is_awake():
+                    self._safe_emit(self.bridge.task_finished, ExecutionResult(reply="Didn't catch that. Try again."), "")
+                else:
+                    self._safe_emit(self.bridge.task_finished, ExecutionResult(reply=""), "")
+                return
+
+            if self.config.dictation_mode:
+                low = transcript.strip().lower().rstrip(".!?,")
+                if low in {"stop dictation", "dictation off", "disable dictation", "stop dictating", "exit dictation"}:
+                    self._dictation_stabilizer.reset()
+                    self._safe_emit(
+                        self.bridge.task_finished,
+                        ExecutionResult(reply="Live dictation off.", ui_command="dictation_off"),
+                        "",
+                    )
+                    return
+                self._safe_emit(
+                    self.bridge.task_finished,
+                    ExecutionResult(reply=transcript, ui_command="dictation_flush"),
+                    "",
+                )
+                return
+
+            wake_needed = self.config.wake_word_enabled and time.monotonic() > self._wake_active_until
+            if wake_needed:
+                wm = match_wake_word(transcript, self.config.effective_wake_word, enabled=True)
+                if not wm.matched:
+                    # Background talk without wake word: ignore silently in standby
+                    self._safe_emit(self.bridge.task_finished, ExecutionResult(reply=""), "")
+                    return
+                if wm.wake_only:
+                    self._safe_emit(self.bridge.wake_activated, True)
+                    self._safe_emit(self.bridge.task_finished, ExecutionResult(reply=""), "")
+                    return
+                transcript = wm.command
+                self._safe_emit(self.bridge.wake_activated, False)
+            else:
+                self._wake_active_until = time.monotonic() + float(self.config.wake_grace_sec)
+
+            self._safe_emit(self.bridge.thinking_changed, True, f'"{transcript[:30]}…"')
+            res = self.router.run_command(transcript, source="Voice")
+            self._safe_emit(self.bridge.task_finished, res, "")
+        except Exception as exc:
+            self._safe_emit(self.bridge.task_finished, None, str(exc))
+
+    def _worker_text(self, text: str) -> None:
+        try:
+            res = self.router.run_command(text, source="Text")
+            self._safe_emit(self.bridge.task_finished, res, "")
+        except Exception as exc:
+            self._safe_emit(self.bridge.task_finished, None, str(exc))
+
+    def _confirm_from_worker(self, description: str) -> bool:
+        if getattr(self, "_shutting_down", False):
+            return False
+        evt = threading.Event()
+        box = [False]
+        self._safe_emit(self.bridge.request_approval, description, evt, box)
+        evt.wait(timeout=120)
+        return box[0]
+
+    def _show_approval_dialog(self, description: str, evt: threading.Event, box: list[bool]) -> None:
+        dlg = ApprovalDialog(description, stealth_enabled=self.config.stealth_capture)
+        box[0] = dlg.exec() == ApprovalDialog.DialogCode.Accepted
+        evt.set()
+
+    def _on_task_finished(self, result: ExecutionResult | None, error: str) -> None:
+        self._busy = False
+        self.bar.set_thinking(False)
+        self.dashboard.set_busy(False)
+        if self.dashboard.isVisible():
+            self.dashboard.refresh()
+        if error:
+            self.bar.show_reply(f"Error: {error}")
+            self.tts.speak(error)
+            return
+        if result is None:
+            return
+
+        if result.ui_command == "hide":
+            self.hide_bar()
+        elif result.ui_command == "dictation_on":
+            self.toggle_dictation(True)
+            return
+        elif result.ui_command == "dictation_off":
+            self.toggle_dictation(False)
+            return
+        elif result.ui_command == "dictation_flush":
+            tail = self._dictation_stabilizer.finalize(result.reply)
+            if tail:
+                try:
+                    self.router.input.type_text(tail)
+                except Exception:
+                    pass
+            self.bar.show_live_transcript("")
+            return
+        elif result.ui_command == "stealth_on" and not self.config.stealth_capture:
+            self.toggle_stealth()
+        elif result.ui_command == "stealth_off" and self.config.stealth_capture:
+            self.toggle_stealth()
+        elif result.ui_command == "meeting_on" and not self.loopback.is_running:
+            self.toggle_meeting_audio()
+        elif result.ui_command == "meeting_off" and self.loopback.is_running:
+            self.toggle_meeting_audio()
+        elif result.ui_command == "mute":
+            self.tts.stop()
+        elif result.ui_command == "cancel":
+            self.tts.stop()
+            self.router.cancel_active()
+        elif result.ui_command == "settings":
+            self.open_settings()
+        elif result.ui_command == "show_numbers" and result.overlay_controls is not None:
+            self.overlay.show_numbers(result.overlay_controls)
+
+        if result.highlight_box:
+            hx, hy, hw, hh, label = result.highlight_box
+            self.overlay.show_highlight(hx, hy, hw, hh, label)
+
+        if result.reply:
+            # Never pop open the expanded card on voice turns unless the user opened the card!
+            self.bar.show_live_transcript("")
+            self.bar.show_reply(result.reply)
+            if result.ui_command != "hide":
+                self.tts.speak(result.reply)
+
+    def run(self) -> int:
+        return self.qt_app.exec()
+
+    def cleanup(self) -> None:
+        self._shutting_down = True
+        self.mic.stop()
+        self.loopback.stop()
+        self.stt.close()
+        self.tts.shutdown()
+        self.router.close()
+        self._wake_timer.stop()
+        self.dashboard.close()
+        self.meet_win.close()
+        self.settings_win.close()
+        user32 = getattr(ctypes, "windll", None)
+        if user32 is not None and self._hotkey_registered:
+            user32.user32.UnregisterHotKey(None, HOTKEY_ID)
+            self._hotkey_registered = False

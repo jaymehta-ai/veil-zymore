@@ -1,0 +1,568 @@
+"""Direct Win32 SendInput mouse/keyboard injection and Windows app launching."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import shutil
+import subprocess
+import time
+from ctypes import wintypes
+from pathlib import Path
+
+from .dpi import ensure_dpi_aware
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C}
+
+VK_MAP: dict[str, int] = {
+    "backspace": 0x08,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "shift": 0x10,
+    "ctrl": 0x11,
+    "control": 0x11,
+    "primary": 0x11,
+    "alt": 0x12,
+    "pause": 0x13,
+    "capslock": 0x14,
+    "escape": 0x1B,
+    "esc": 0x1B,
+    "space": 0x20,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "end": 0x23,
+    "home": 0x24,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    "printscreen": 0x2C,
+    "insert": 0x2D,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "win": 0x5B,
+    "meta": 0x5B,
+    "super": 0x5B,
+    ";": 0xBA,
+    "=": 0xBB,
+    ",": 0xBC,
+    "-": 0xBD,
+    ".": 0xBE,
+    "/": 0xBF,
+    "`": 0xC0,
+    "[": 0xDB,
+    "\\": 0xDC,
+    "]": 0xDD,
+    "'": 0xDE,
+}
+for _ch in range(ord("a"), ord("z") + 1):
+    VK_MAP[chr(_ch)] = ord(chr(_ch).upper())
+for _d in range(10):
+    VK_MAP[str(_d)] = 0x30 + _d
+for _fn in range(1, 13):
+    VK_MAP[f"f{_fn}"] = 0x6F + _fn
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("_u",)
+    _fields_ = [("type", wintypes.DWORD), ("_u", _INPUT_UNION)]
+
+
+KNOWN_APPS: dict[str, str] = {
+    "notepad": "notepad.exe",
+    "notes": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "explorer": "explorer.exe",
+    "files": "explorer.exe",
+    "file explorer": "explorer.exe",
+    "cmd": "cmd.exe",
+    "terminal": "wt.exe",
+    "powershell": "powershell.exe",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "browser": "https://www.google.com",
+    "settings": "ms-settings:",
+    "system settings": "ms-settings:",
+    "task manager": "taskmgr.exe",
+    "paint": "mspaint.exe",
+    "snipping tool": "ms-screenclip:",
+    "vscode": "code",
+    "vs code": "code",
+    "spotify": "spotify:",
+    "discord": "discord:",
+    "mail": "mailto:",
+}
+
+KNOWN_FOLDERS: dict[str, Path] = {
+    "desktop": Path.home() / "Desktop",
+    "downloads": Path.home() / "Downloads",
+    "documents": Path.home() / "Documents",
+    "pictures": Path.home() / "Pictures",
+    "videos": Path.home() / "Videos",
+    "music": Path.home() / "Music",
+    "home": Path.home(),
+}
+
+
+class Win32Input:
+    """In-process Win32 SendInput controller with multi-monitor DPI-aware scaling."""
+
+    def __init__(self) -> None:
+        ensure_dpi_aware()
+        self._user32 = getattr(ctypes, "windll", None)
+        if self._user32 is not None:
+            self._u32 = self._user32.user32
+            self._k32 = self._user32.kernel32
+        else:
+            self._u32 = None
+            self._k32 = None
+
+    def _send(self, events: list[INPUT]) -> None:
+        if self._u32 is None or not events:
+            return
+        arr = (INPUT * len(events))(*events)
+        sent = self._u32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
+        if sent != len(events):
+            raise PermissionError("Windows blocked synthetic input to the target window (UIPI).")
+
+    def _to_absolute(self, x: int, y: int) -> tuple[int, int]:
+        vx = self._u32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        vy = self._u32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        vw = max(1, self._u32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        vh = max(1, self._u32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        ax = int(((x - vx) * 65535) / max(1, vw - 1)) if vw > 1 else 0
+        ay = int(((y - vy) * 65535) / max(1, vh - 1)) if vh > 1 else 0
+        return max(0, min(65535, ax)), max(0, min(65535, ay))
+
+    def move(self, x: int, y: int) -> None:
+        if self._u32 is None:
+            return
+        ax, ay = self._to_absolute(x, y)
+        evt = INPUT(
+            type=INPUT_MOUSE,
+            mi=MOUSEINPUT(
+                dx=ax,
+                dy=ay,
+                mouseData=0,
+                dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time=0,
+                dwExtraInfo=0,
+            ),
+        )
+        self._send([evt])
+
+    def click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> None:
+        if self._u32 is None:
+            return
+        btn = button.lower().strip()
+        if btn == "right":
+            down_f, up_f = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
+        elif btn == "middle":
+            down_f, up_f = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
+        else:
+            down_f, up_f = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+
+        ax, ay = self._to_absolute(x, y)
+        base = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+        events: list[INPUT] = []
+        for _ in range(max(1, clicks)):
+            events.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(ax, ay, 0, base | down_f, 0, 0)))
+            events.append(INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(ax, ay, 0, base | up_f, 0, 0)))
+        self._send(events)
+
+    def scroll(self, delta: int, x: int | None = None, y: int | None = None) -> None:
+        if self._u32 is None:
+            return
+        if x is not None and y is not None:
+            self.move(x, y)
+        # Positive delta = scroll down visually => negative WHEEL_DELTA on Win32.
+        wheel_amt = int(-delta * 120)
+        evt = INPUT(
+            type=INPUT_MOUSE,
+            mi=MOUSEINPUT(0, 0, wintypes.DWORD(wheel_amt & 0xFFFFFFFF), MOUSEEVENTF_WHEEL, 0, 0),
+        )
+        self._send([evt])
+
+    def type_text(self, text: str) -> None:
+        if self._u32 is None or not text:
+            return
+        events: list[INPUT] = []
+        for ch in text:
+            if ch == "\n":
+                events.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0x0D, 0, 0, 0, 0)))
+                events.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0x0D, 0, KEYEVENTF_KEYUP, 0, 0)))
+                continue
+            code = ord(ch)
+            events.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0)))
+            events.append(
+                INPUT(
+                    type=INPUT_KEYBOARD,
+                    ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0),
+                )
+            )
+        # Send in chunks so large pastes don't fail or drop characters.
+        for i in range(0, len(events), 64):
+            self._send(events[i : i + 64])
+            if i + 64 < len(events):
+                time.sleep(0.005)
+
+    def press_shortcut(self, chord: str) -> None:
+        parts = [p.strip().lower() for p in chord.split("+") if p.strip()]
+        if not parts:
+            raise ValueError("Empty shortcut.")
+        vks: list[int] = []
+        for part in parts:
+            if part not in VK_MAP:
+                raise ValueError(f"Unsupported key in shortcut: {part}")
+            vks.append(VK_MAP[part])
+        if self._u32 is None:
+            return
+        events: list[INPUT] = []
+        for vk in vks:
+            flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0
+            events.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, flags, 0, 0)))
+        for vk in reversed(vks):
+            flags = KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0)
+            events.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, flags, 0, 0)))
+        self._send(events)
+
+    def focus_window(self, hwnd: int) -> bool:
+        if self._u32 is None or not hwnd:
+            return False
+        fg = self._u32.GetForegroundWindow()
+        if fg == hwnd:
+            return True
+        fg_tid = self._u32.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = self._k32.GetCurrentThreadId()
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(self._u32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            self._u32.ShowWindow(hwnd, 9)  # SW_RESTORE if minimized
+            ok = bool(self._u32.SetForegroundWindow(hwnd))
+        finally:
+            if attached:
+                self._u32.AttachThreadInput(cur_tid, fg_tid, False)
+        return ok
+
+    def _resolve_windows_app(self, cmd: str) -> str | None:
+        direct = shutil.which(cmd)
+        if direct:
+            return direct
+        if os.path.isabs(cmd) and os.path.isfile(cmd):
+            return cmd
+
+        raw_low = cmd.strip().lower()
+        exe_name = cmd if raw_low.endswith(".exe") else f"{cmd}.exe"
+        # Check Windows App Paths registry keys + installed Uninstall & Start Menu index
+        idx = _get_os_app_index()
+        for probe in (raw_low, exe_name.lower(), raw_low.removesuffix(".exe")):
+            if probe in idx:
+                return idx[probe]
+
+        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+        pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        common_map: dict[str, list[Path]] = {
+            "chrome.exe": [
+                Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe",
+                Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe",
+                Path(local_app) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            ],
+            "msedge.exe": [
+                Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                Path(local_app) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            ],
+            "firefox.exe": [
+                Path(pf) / "Mozilla Firefox" / "firefox.exe",
+                Path(pf86) / "Mozilla Firefox" / "firefox.exe",
+            ],
+            "brave.exe": [
+                Path(pf) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                Path(local_app) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+            ],
+            "code.exe": [
+                Path(local_app) / "Programs" / "Microsoft VS Code" / "Code.exe",
+                Path(pf) / "Microsoft VS Code" / "Code.exe",
+            ],
+        }
+        for candidate in common_map.get(exe_name.lower(), ()):
+            if candidate.is_file():
+                return str(candidate)
+
+        # Substring fuzzy match across OS registry index (display names & registered exes)
+        best: tuple[int, str] | None = None
+        q = raw_low.removesuffix(".exe").strip()
+        if q:
+            for name, path in idx.items():
+                if q in name:
+                    score = len(name) - len(q)
+                    if best is None or score < best[0]:
+                        best = (score, path)
+        return best[1] if best else None
+
+    def open_url_in_browser(self, browser: str, url: str) -> str:
+        low = (browser or "").strip().lower()
+        exe_key = "chrome.exe"
+        label = "Chrome"
+        if "edge" in low:
+            exe_key, label = "msedge.exe", "Edge"
+        elif "firefox" in low:
+            exe_key, label = "firefox.exe", "Firefox"
+        elif "brave" in low:
+            exe_key, label = "brave.exe", "Brave"
+        exe = self._resolve_windows_app(exe_key)
+        if exe:
+            subprocess.Popen([exe, url], shell=False)
+            return f"Opened {url} in {label}."
+        os.startfile(url)
+        return f"Opened {url}."
+
+    def launch(self, target: str) -> str:
+        raw = target.strip()
+        key = raw.lower()
+        key_no_exe = key[:-4] if key.endswith(".exe") else key
+        if key in KNOWN_FOLDERS:
+            folder = KNOWN_FOLDERS[key]
+            os.startfile(str(folder))
+            return f"Opened {folder.name} folder."
+        if key_no_exe in {"vscode", "vs code", "visual studio code", "code"}:
+            code_exe = self._resolve_windows_app("code.exe")
+            if code_exe:
+                subprocess.Popen([code_exe], shell=False)
+                return "Opened Visual Studio Code."
+        if key_no_exe == "antigravity":
+            local_agy = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "antigravity" / "Antigravity.exe"
+            if local_agy.is_file():
+                subprocess.Popen([str(local_agy)], shell=False)
+                return "Opened Antigravity."
+        lookup_key = key if key in KNOWN_APPS else key_no_exe
+        if lookup_key in KNOWN_APPS:
+            cmd = KNOWN_APPS[lookup_key]
+            if ":" in cmd and not cmd.endswith(".exe"):
+                os.startfile(cmd)
+                return f"Opened {raw}."
+            resolved = self._resolve_windows_app(cmd)
+            if resolved:
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if resolved.lower().endswith((".cmd", ".bat")) else 0
+                subprocess.Popen([resolved], shell=False, creationflags=flags)
+                return f"Opened {raw}."
+            shortcut = _find_start_menu_shortcut(key)
+            if shortcut is not None:
+                os.startfile(str(shortcut))
+                return f"Opened {shortcut.stem}."
+            try:
+                os.startfile(cmd)
+                return f"Opened {raw}."
+            except OSError as exc:
+                raise FileNotFoundError(f"Could not find {raw} installed on this PC.") from exc
+        if key.startswith(("http://", "https://")):
+            os.startfile(raw)
+            return f"Opened {raw}."
+        # Search Start Menu shortcuts for installed Windows apps
+        shortcut = _find_start_menu_shortcut(key)
+        if shortcut is not None:
+            os.startfile(str(shortcut))
+            return f"Opened {shortcut.stem}."
+        resolved_any = self._resolve_windows_app(raw)
+        if resolved_any:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if resolved_any.lower().endswith((".cmd", ".bat")) else 0
+            subprocess.Popen([resolved_any], shell=False, creationflags=flags)
+            return f"Opened {raw}."
+        # Fallback: ShellExecute via os.startfile (never shell=True terminal popup!)
+        os.startfile(raw)
+        return f"Opened {raw}."
+
+
+_SHORTCUT_CACHE: list[tuple[str, Path]] | None = None
+_OS_APP_INDEX: dict[str, str] | None = None
+
+
+def _clean_reg_exe(raw_val: str) -> str | None:
+    s = str(raw_val or "").strip()
+    if not s:
+        return None
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        if end > 1:
+            s = s[1:end]
+    else:
+        idx = s.lower().find(".exe")
+        if idx >= 0:
+            s = s[: idx + 4]
+    s = os.path.expandvars(s.strip().strip('"'))
+    return s if s.lower().endswith(".exe") and os.path.isfile(s) else None
+
+
+def _get_os_app_index() -> dict[str, str]:
+    """Scan Windows Registry App Paths + Uninstall entries once for fast OS-level app launching."""
+    global _OS_APP_INDEX
+    if _OS_APP_INDEX is not None:
+        return _OS_APP_INDEX
+    index: dict[str, str] = {}
+    if os.name == "nt":
+        try:
+            import winreg
+
+            roots = (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE)
+            app_paths_subkeys = (
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+            )
+            for root in roots:
+                for subkey in app_paths_subkeys:
+                    try:
+                        with winreg.OpenKey(root, subkey) as k:
+                            i = 0
+                            while True:
+                                try:
+                                    sub_name = winreg.EnumKey(k, i)
+                                    i += 1
+                                    with winreg.OpenKey(k, sub_name) as sk:
+                                        val, _ = winreg.QueryValueEx(sk, None)
+                                        exe = _clean_reg_exe(str(val))
+                                        if exe:
+                                            low = sub_name.lower()
+                                            index.setdefault(low, exe)
+                                            index.setdefault(low.removesuffix(".exe"), exe)
+                                except OSError:
+                                    if i > 1000:
+                                        break
+                                    break
+                    except OSError:
+                        continue
+
+            uninstall_subkeys = (
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            )
+            for root in roots:
+                for subkey in uninstall_subkeys:
+                    try:
+                        with winreg.OpenKey(root, subkey) as k:
+                            i = 0
+                            while True:
+                                try:
+                                    entry_name = winreg.EnumKey(k, i)
+                                    i += 1
+                                except OSError:
+                                    break
+                                try:
+                                    with winreg.OpenKey(k, entry_name) as sk:
+                                        dname, _ = winreg.QueryValueEx(sk, "DisplayName")
+                                        name_key = str(dname).strip().lower()
+                                        if not name_key:
+                                            continue
+                                        exe = None
+                                        try:
+                                            icon_val, _ = winreg.QueryValueEx(sk, "DisplayIcon")
+                                            cand = _clean_reg_exe(str(icon_val))
+                                            if cand and not Path(cand).name.lower().startswith(("unins", "setup")):
+                                                exe = cand
+                                        except OSError:
+                                            pass
+                                        if exe:
+                                            index.setdefault(name_key, exe)
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+    _OS_APP_INDEX = index
+    return index
+
+
+def _find_start_menu_shortcut(query: str) -> Path | None:
+    global _SHORTCUT_CACHE
+    if _SHORTCUT_CACHE is None:
+        roots = [
+            Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+            / "Microsoft"
+            / "Windows"
+            / "Start Menu"
+            / "Programs",
+            Path(os.environ.get("APPDATA", ""))
+            / "Microsoft"
+            / "Windows"
+            / "Start Menu"
+            / "Programs",
+        ]
+        entries: list[tuple[str, Path]] = []
+        for root in roots:
+            if not root.exists():
+                continue
+            for lnk in root.rglob("*.lnk"):
+                entries.append((lnk.stem.lower(), lnk))
+        _SHORTCUT_CACHE = entries
+
+    best: tuple[int, Path] | None = None
+    for stem, lnk in _SHORTCUT_CACHE:
+        if stem == query:
+            return lnk
+        if query in stem:
+            score = len(stem) - len(query)
+            if best is None or score < best[0]:
+                best = (score, lnk)
+    return best[1] if best else None
